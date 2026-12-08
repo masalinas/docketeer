@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "docketeer.fullname" . }}-worker-parse
+  labels:
+    {{- include "docketeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-parse
+spec:
+  {{- if not .Values.keda.enabled }}
+  replicas: {{ .Values.workerParse.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "docketeer.componentSelectorLabels" (dict "ctx" . "component" "worker-parse") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "docketeer.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker-parse
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "docketeer.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.backendPodSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.workerParse.terminationGracePeriodSeconds }}
+      containers:
+        - name: worker-parse
+          image: "{{ .Values.workerParse.image.repository }}:{{ .Values.workerParse.image.tag }}"
+          imagePullPolicy: {{ .Values.workerParse.image.pullPolicy }}
+          command:
+            - python
+            - -m
+            - app.workers.parse_main
+          envFrom:
+            - configMapRef:
+                name: {{ include "docketeer.configMapName" . }}
+            - secretRef:
+                name: {{ include "docketeer.secretName" . }}
+          {{- with .Values.workerParse.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - 'test -n "$(find ${PARSE_WORKER_HEARTBEAT_FILE:-/tmp/worker_parse_heartbeat} -mmin -2 2>/dev/null)"'
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: docling-cache
+              mountPath: /cache/docling
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.workerParse.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+      volumes:
+        - name: docling-cache
+          emptyDir:
+            sizeLimit: {{ .Values.workerParse.cacheSizeLimit }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+      {{- with .Values.workerParse.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerParse.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerParse.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,286 @@
+# Default production-ready values for the Docketeer Helm chart.
+# Override with values-aws-eks.yaml (AWS EKS + Bedrock + IRSA) or
+# values-onprem-gpu.yaml (On-Prem Kubernetes + vLLM + Infinity + NVIDIA GPU).
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  # Add EKS IRSA annotation here, e.g.:
+  # eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/docketeer-eks-role
+  annotations: {}
+
+# Non-sensitive runtime configuration mapped to a shared ConfigMap
+config:
+  APP_NAME: "Docketeer RAG API"
+  DEBUG: "false"
+  LOG_LEVEL: "INFO"
+
+  # Object storage (leave S3_ENDPOINT_URL empty for native Amazon S3 + IAM/IRSA)
+  S3_ENDPOINT_URL: ""
+  S3_BUCKET: "docketeer-documents"
+  S3_REGION: "us-east-1"
+
+  # Qdrant vector store
+  QDRANT_URL: "http://qdrant:6333"
+  QDRANT_COLLECTION: "chunks_active"
+  QDRANT_PREFER_GRPC: "true"
+  QDRANT_QUANTIZATION_ENABLED: "true"
+  QDRANT_UPSERT_BATCH_SIZE: "256"
+
+  # Dense embeddings & sparse BM25
+  EMBEDDING_PROVIDER: "openai_compatible"
+  EMBEDDING_BASE_URL: "http://infinity:7997/v1"
+  EMBEDDING_MODEL: "BAAI/bge-m3"
+  EMBEDDING_DIMENSION: "1024"
+  EMBEDDING_BATCH_SIZE: "32"
+  EMBEDDING_CONCURRENCY: "4"
+  SPARSE_ENCODER: "fastembed"
+
+  # LLM provider
+  LLM_PROVIDER: "openai_compatible"
+  LLM_BASE_URL: "http://vllm:8000/v1"
+  LLM_MODEL: "Qwen/Qwen2.5-14B-Instruct-AWQ"
+  LLM_TEMPERATURE: "0.1"
+  LLM_MAX_TOKENS: "2048"
+  LLM_TIMEOUT_SECONDS: "120"
+
+  # Reranker provider
+  RERANKER_PROVIDER: "http"
+  RERANKER_MODEL: "BAAI/bge-reranker-v2-m3"
+  RERANKER_BASE_URL: "http://infinity:7997"
+  RERANKER_FALLBACK_ON_ERROR: "true"
+
+  # Cloud inference settings (used when provider=bedrock)
+  AWS_REGION: "us-east-1"
+  BEDROCK_ENDPOINT_URL: ""
+
+  # Two-pool ingestion worker tuning
+  DOCLING_OCR_MODE: "auto"
+  PARSE_WORKER_CONCURRENCY: "1"
+  PARSE_WORKER_HEARTBEAT_FILE: "/tmp/worker_parse_heartbeat"
+  PARSE_WORKER_SHUTDOWN_GRACE_SECONDS: "45"
+  EMBED_WORKER_CONCURRENCY: "2"
+  EMBED_WORKER_HEARTBEAT_FILE: "/tmp/worker_embed_heartbeat"
+  EMBED_WORKER_SHUTDOWN_GRACE_SECONDS: "45"
+
+  # Runtime hardening, rate limiting & Prometheus metrics
+  CORS_ALLOWED_ORIGINS: ""
+  SECURITY_HEADERS_ENABLED: "true"
+  TRUST_PROXY_HEADERS: "true"
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_WINDOW_SECONDS: "60"
+  RATE_LIMIT_UPLOAD_PER_MINUTE: "30"
+  RATE_LIMIT_QUERY_PER_MINUTE: "60"
+  RATE_LIMIT_FAIL_OPEN: "true"
+  METRICS_ENABLED: "true"
+
+# Sensitive runtime credentials.
+# In production, set secrets.existingSecret (e.g. managed by External Secrets Operator)
+# containing keys: DATABASE_URL, REDIS_URL, KEDA_REDIS_ADDRESS, and optional API/S3 keys.
+secrets:
+  existingSecret: ""
+  databaseUrl: "postgresql+asyncpg://docketeer:CHANGE_ME@postgres:5432/docketeer"
+  redisUrl: "redis://valkey:6379/0"
+  kedaRedisAddress: "valkey:6379"
+  kedaRedisPassword: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+  qdrantApiKey: ""
+  embeddingApiKey: ""
+  llmApiKey: ""
+  rerankerApiKey: ""
+
+# Alembic pre-install/pre-upgrade database migration Job
+migrations:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# Hardened backend Pod & Container security contexts (matches Dockerfile appuser UID 1000)
+backendPodSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL
+
+api:
+  image:
+    repository: ghcr.io/docketeer/docketeer-api
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 2
+  port: 8000
+  terminationGracePeriodSeconds: 30
+  service:
+    type: ClusterIP
+    port: 8000
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+frontend:
+  image:
+    repository: ghcr.io/docketeer/docketeer-frontend
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 2
+  port: 8080
+  terminationGracePeriodSeconds: 15
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+workerParse:
+  image:
+    repository: ghcr.io/docketeer/docketeer-worker-parse
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  terminationGracePeriodSeconds: 60
+  cacheSizeLimit: 4Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 4Gi
+    limits:
+      cpu: "2"
+      memory: 8Gi
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  keda:
+    minReplicaCount: 0
+    maxReplicaCount: 10
+    pendingEntriesCount: "2"
+    pollingInterval: 15
+    cooldownPeriod: 120
+
+workerEmbed:
+  image:
+    repository: ghcr.io/docketeer/docketeer-worker-embed
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  terminationGracePeriodSeconds: 60
+  cacheSizeLimit: 2Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  keda:
+    minReplicaCount: 0
+    maxReplicaCount: 12
+    pendingEntriesCount: "5"
+    pollingInterval: 15
+    cooldownPeriod: 90
+
+# KEDA autoscaling on Valkey/Redis Streams consumer groups
+keda:
+  enabled: true
+  enableTLS: false
+  parseStream: "stream:parse"
+  parseConsumerGroup: "workers:parse"
+  embedStream: "stream:embed"
+  embedConsumerGroup: "workers:embed"
+
+pdb:
+  enabled: true
+  apiMinAvailable: 1
+  frontendMinAvailable: 1
+
+networkPolicy:
+  enabled: true
+  allowExternalHttps: true
+  internalEgressPorts:
+    - 5432
+    - 6379
+    - 6333
+    - 6334
+    - 8333
+    - 8000
+    - 7997
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "512m"
+  hosts:
+    - host: docketeer.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}

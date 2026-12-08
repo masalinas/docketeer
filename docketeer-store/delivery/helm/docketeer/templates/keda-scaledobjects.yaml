@@ -1,0 +1,67 @@
+{{- if .Values.keda.enabled }}
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "docketeer.fullname" . }}-redis-auth
+  labels:
+    {{- include "docketeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: autoscaling
+spec:
+  secretTargetRef:
+    - parameter: address
+      name: {{ include "docketeer.secretName" . }}
+      key: KEDA_REDIS_ADDRESS
+    {{- if or .Values.secrets.existingSecret .Values.secrets.kedaRedisPassword }}
+    - parameter: password
+      name: {{ include "docketeer.secretName" . }}
+      key: KEDA_REDIS_PASSWORD
+    {{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "docketeer.fullname" . }}-worker-parse
+  labels:
+    {{- include "docketeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-parse
+spec:
+  scaleTargetRef:
+    name: {{ include "docketeer.fullname" . }}-worker-parse
+  pollingInterval: {{ .Values.workerParse.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.workerParse.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.workerParse.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.workerParse.keda.maxReplicaCount }}
+  triggers:
+    - type: redis-streams
+      metadata:
+        stream: {{ .Values.keda.parseStream | quote }}
+        consumerGroup: {{ .Values.keda.parseConsumerGroup | quote }}
+        pendingEntriesCount: {{ .Values.workerParse.keda.pendingEntriesCount | quote }}
+        enableTLS: {{ .Values.keda.enableTLS | quote }}
+      authenticationRef:
+        name: {{ include "docketeer.fullname" . }}-redis-auth
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "docketeer.fullname" . }}-worker-embed
+  labels:
+    {{- include "docketeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-embed
+spec:
+  scaleTargetRef:
+    name: {{ include "docketeer.fullname" . }}-worker-embed
+  pollingInterval: {{ .Values.workerEmbed.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.workerEmbed.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.workerEmbed.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.workerEmbed.keda.maxReplicaCount }}
+  triggers:
+    - type: redis-streams
+      metadata:
+        stream: {{ .Values.keda.embedStream | quote }}
+        consumerGroup: {{ .Values.keda.embedConsumerGroup | quote }}
+        pendingEntriesCount: {{ .Values.workerEmbed.keda.pendingEntriesCount | quote }}
+        enableTLS: {{ .Values.keda.enableTLS | quote }}
+      authenticationRef:
+        name: {{ include "docketeer.fullname" . }}-redis-auth
+{{- end }}

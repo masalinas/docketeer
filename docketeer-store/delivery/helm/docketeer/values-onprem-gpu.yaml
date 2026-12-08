@@ -1,0 +1,120 @@
+# On-Premises GPU Kubernetes Profile:
+# Private vLLM (Qwen2.5-14B-Instruct-AWQ) + Infinity (BAAI/bge-m3 + bge-reranker-v2-m3)
+# + SeaweedFS S3 + Self-Hosted Qdrant + CUDA-accelerated Docling worker-parse + KEDA.
+
+config:
+  APP_NAME: "Docketeer RAG API (On-Prem GPU)"
+  LOG_LEVEL: "INFO"
+
+  # In-cluster SeaweedFS S3 gateway
+  S3_ENDPOINT_URL: "http://seaweedfs-s3.storage.svc.cluster.local:8333"
+  S3_BUCKET: "docketeer-documents"
+  S3_REGION: "us-east-1"
+
+  # Self-hosted Qdrant cluster
+  QDRANT_URL: "http://qdrant.storage.svc.cluster.local:6333"
+  QDRANT_COLLECTION: "chunks_active"
+  QDRANT_PREFER_GRPC: "true"
+  QDRANT_QUANTIZATION_ENABLED: "true"
+  QDRANT_UPSERT_BATCH_SIZE: "256"
+
+  # On-Prem Infinity embeddings (1024-dim bge-m3) & cross-encoder reranker
+  EMBEDDING_PROVIDER: "openai_compatible"
+  EMBEDDING_BASE_URL: "http://infinity.inference.svc.cluster.local:7997/v1"
+  EMBEDDING_MODEL: "BAAI/bge-m3"
+  EMBEDDING_DIMENSION: "1024"
+  EMBEDDING_BATCH_SIZE: "64"
+  EMBEDDING_CONCURRENCY: "4"
+  SPARSE_ENCODER: "fastembed"
+
+  RERANKER_PROVIDER: "http"
+  RERANKER_MODEL: "BAAI/bge-reranker-v2-m3"
+  RERANKER_BASE_URL: "http://infinity.inference.svc.cluster.local:7997"
+  RERANKER_FALLBACK_ON_ERROR: "true"
+
+  # On-Prem vLLM OpenAI-compatible server
+  LLM_PROVIDER: "openai_compatible"
+  LLM_BASE_URL: "http://vllm.inference.svc.cluster.local:8000/v1"
+  LLM_MODEL: "Qwen/Qwen2.5-14B-Instruct-AWQ"
+  LLM_TEMPERATURE: "0.1"
+  LLM_MAX_TOKENS: "2048"
+  LLM_TIMEOUT_SECONDS: "120"
+
+  PARSE_WORKER_CONCURRENCY: "2"
+  EMBED_WORKER_CONCURRENCY: "4"
+  DOCLING_OCR_MODE: "auto"
+
+  SECURITY_HEADERS_ENABLED: "true"
+  TRUST_PROXY_HEADERS: "true"
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_UPLOAD_PER_MINUTE: "30"
+  RATE_LIMIT_QUERY_PER_MINUTE: "60"
+  RATE_LIMIT_FAIL_OPEN: "true"
+  METRICS_ENABLED: "true"
+
+workerParse:
+  image:
+    repository: ghcr.io/docketeer/docketeer-worker-parse-cuda
+    tag: "1.0.0"
+  cacheSizeLimit: 8Gi
+  resources:
+    requests:
+      cpu: "2"
+      memory: 8Gi
+      nvidia.com/gpu: "1"
+    limits:
+      cpu: "4"
+      memory: 16Gi
+      nvidia.com/gpu: "1"
+  nodeSelector:
+    accelerator: nvidia
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  keda:
+    minReplicaCount: 0
+    maxReplicaCount: 4
+    pendingEntriesCount: "2"
+    pollingInterval: 15
+    cooldownPeriod: 180
+
+workerEmbed:
+  keda:
+    minReplicaCount: 1
+    maxReplicaCount: 8
+    pendingEntriesCount: "5"
+    pollingInterval: 15
+    cooldownPeriod: 90
+
+keda:
+  enabled: true
+  enableTLS: false
+
+pdb:
+  enabled: true
+  apiMinAvailable: 1
+  frontendMinAvailable: 1
+
+networkPolicy:
+  enabled: true
+  allowExternalHttps: false
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "512m"
+  hosts:
+    - host: docketeer.internal
+      paths:
+        - path: /
+          pathType: Prefix
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 30s

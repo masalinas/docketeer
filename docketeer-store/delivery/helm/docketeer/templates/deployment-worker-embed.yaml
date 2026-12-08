@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "docketeer.fullname" . }}-worker-embed
+  labels:
+    {{- include "docketeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-embed
+spec:
+  {{- if not .Values.keda.enabled }}
+  replicas: {{ .Values.workerEmbed.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "docketeer.componentSelectorLabels" (dict "ctx" . "component" "worker-embed") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "docketeer.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker-embed
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "docketeer.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.backendPodSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.workerEmbed.terminationGracePeriodSeconds }}
+      containers:
+        - name: worker-embed
+          image: "{{ .Values.workerEmbed.image.repository }}:{{ .Values.workerEmbed.image.tag }}"
+          imagePullPolicy: {{ .Values.workerEmbed.image.pullPolicy }}
+          command:
+            - python
+            - -m
+            - app.workers.embed_main
+          envFrom:
+            - configMapRef:
+                name: {{ include "docketeer.configMapName" . }}
+            - secretRef:
+                name: {{ include "docketeer.secretName" . }}
+          {{- with .Values.workerEmbed.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - 'test -n "$(find ${EMBED_WORKER_HEARTBEAT_FILE:-/tmp/worker_embed_heartbeat} -mmin -2 2>/dev/null)"'
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: fastembed-cache
+              mountPath: /cache/fastembed
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.workerEmbed.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+      volumes:
+        - name: fastembed-cache
+          emptyDir:
+            sizeLimit: {{ .Values.workerEmbed.cacheSizeLimit }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+      {{- with .Values.workerEmbed.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerEmbed.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerEmbed.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

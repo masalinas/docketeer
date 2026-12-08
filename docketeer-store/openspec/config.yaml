@@ -1,0 +1,62 @@
+schema: spec-driven
+
+context: |
+  Project: docketeer — Private, horizontally scalable RAG platform.
+  Repository layout (multirepo, sibling folders under /home/miguel/git/docketeer):
+  - docketeer-store: ONLY OpenSpec artifacts, contracts/openapi.yaml (single source of truth), and delivery/. Never put application code here.
+  - docketeer-backend: Python 3.12 (uv), FastAPI, Pydantic v2, PostgreSQL 16 (SQLAlchemy async + Alembic), SeaweedFS (S3 via aioboto3), Valkey/Redis 7 (Streams + Pub/Sub + DLQ + XAUTOCLAIM + locks),      
+  Qdrant (gRPC, hybrid dense + sparse BM25 via FastEmbed), Docling (parsing + selective OCR + HybridChunker).
+  - docketeer-frontend: React + TypeScript strict + Vite + TanStack Query + Tailwind + openapi-typescript + Nginx reverse proxy (/api).
+
+  Architecture constraints:
+  - Contract-first: OpenAPI 3.1 at docketeer-store/contracts/openapi.yaml; backend parity test + frontend generated types.
+  - Hexagonal / Ports & Adapters for models: separate LLMProvider, EmbeddingProvider, RerankerProvider ports.
+  - Dev (16GB CPU): Ollama + FastEmbed BM25 + ONNX/FlashRank.
+  - On-Prem (300GB RAM + RTX 5090 32GB): vLLM + Infinity/TEI (bge-m3 + bge-reranker-v2-m3).
+  - Cloud (AWS / EKS + KEDA): AWS Bedrock (or vLLM on EKS), Amazon S3, RDS, ElastiCache Valkey, Qdrant Cluster.
+  - Two-pool ingestion pipeline:
+  1) worker-parse (stream:parse): Docling + selective OCR + HybridChunker -> stores parsed/ and chunks.jsonl in S3 -> enqueues stream:embed.
+  2) worker-embed (stream:embed): batched embeddings + FastEmbed BM25 -> atomic versioned upsert in Qdrant -> marks ready.
+  - Document status lifecycle: queued | parsing | chunking | embedding | indexing | ready | failed.
+  - Lightweight multi-tenancy from day 1 via collection_id (default "default"), SHA-256 deduplication, clean DELETE across S3 + Postgres + Qdrant, SSE for pipeline events (/api/v1/events) and query       
+  streaming (/api/v1/query with verifiable SourceCitation).
+  - Incremental change roadmap (one by one):
+  1. api-contract
+  2. backend-ingestion-api
+  3. worker-parse-docling
+  4. worker-embed-qdrant
+  5. rag-retrieval-api
+  6. frontend-react
+  7. gpu-and-cloud-providers
+  8. hardening-and-k8s
+        
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

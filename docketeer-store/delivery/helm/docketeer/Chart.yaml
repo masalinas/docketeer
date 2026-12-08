@@ -1,0 +1,15 @@
+apiVersion: v2
+name: docketeer
+description: Private, horizontally scalable RAG platform (FastAPI gateway, React/Nginx UI, and KEDA-autoscaled Docling & Embedding worker pools)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - rag
+  - fastapi
+  - qdrant
+  - keda
+  - docling
+  - bedrock
+maintainers:
+  - name: Docketeer Platform Team

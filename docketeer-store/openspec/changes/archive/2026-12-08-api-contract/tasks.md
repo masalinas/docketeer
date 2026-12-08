@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. OpenAPI 3.1 Contract Foundation & Shared Components (`docketeer-store`)
+
+- [x] 1.1 Create `contracts/openapi.yaml` in `docketeer-store` with OpenAPI `3.1.0` metadata (`info`, `servers`, `tags`: `collections`, `documents`, `events`, `query`, `system`), root `x-limits` operational defaults, and verify YAML syntax parses cleanly.
+- [x] 1.2 Define shared reusable `components/schemas` (`Error`, `ErrorCode`, `DocumentStatus`, `Collection`, `CollectionCreateRequest`, `CollectionListResponse`, `DocumentUploadItem`, `DocumentUploadResponse`, `DocumentListItem`, `DocumentListResponse`, `DocumentDetail`, `DocumentStatusResponse`, `PipelineEvent`, `DocumentStatusChangedEvent`, `DocumentProgressEvent`, `HeartbeatEvent`, `QueryHistoryMessage`, `QueryRequest`, `SourceCitation`, `QueryUsage`, `QueryResponse`, `QueryStreamEvent`, `QuerySourcesEvent`, `QueryTokenEvent`, `QueryDoneEvent`, `QueryErrorEvent`, `OverallHealthStatus`, `DependencyHealthStatus`, `DependencyHealth`, `HealthResponse`) using OpenAPI 3.1 nullable idioms and verify zero inline schema duplication.
+- [x] 1.3 Define shared `components/parameters` (`CollectionIdQuery`, `DocumentIdPath`, `DocumentStatusFilter`, `LimitQuery`, `CursorQuery`, `LastEventIdHeader`), `components/headers` (`RetryAfter`, `CacheControlNoCache`, `XAccelBuffering`), and reusable 4xx/5xx `components/responses` (`BadRequest`, `NotFound`, `Conflict`, `PayloadTooLarge`, `UnsupportedMediaType`, `UnprocessableEntity`, `TooManyRequests`, `InternalServerError`, `ServiceUnavailable`) backed by `#/components/schemas/Error`, and verify every error status references a shared response.
+
+## 2. Endpoint Operations & Examples (`docketeer-store`)
+
+- [x] 2.1 Author collection operations (`GET /api/v1/collections`, `POST /api/v1/collections`) with unique camelCase `operationId`s, tags, realistic examples, `"default"` collection documentation, and error responses (`400`, `409`, `422`, `500`), verifying parity with `specs/collections-api/spec.md`.
+- [x] 2.2 Author document operations (`POST /api/v1/documents`, `GET /api/v1/documents`, `GET /api/v1/documents/{document_id}`, `GET /api/v1/documents/{document_id}/status`, `DELETE /api/v1/documents/{document_id}`) including multipart upload (`files[]`, `collection_id`), supported formats (`pdf`, `docx`, `pptx`, `txt`, `md`, `png`, `jpg`), SHA-256 deduplication semantics, cursor pagination, `Retry-After` polling header, clean cross-store deletion (`204 No Content`), `x-limits`, and realistic examples, verifying parity with `specs/documents-api/spec.md`.
+- [x] 2.3 Author real-time pipeline SSE operation (`GET /api/v1/events`) with optional `collection_id` filter, `Last-Event-ID` header, `text/event-stream` response referencing `PipelineEvent`, `x-sse-events` mapping (`document.status_changed`, `document.progress`, `heartbeat`), caching headers, and realistic examples, verifying parity with `specs/pipeline-events-api/spec.md`.
+- [x] 2.4 Author RAG query operation (`POST /api/v1/query`) supporting both `application/json` (`stream: false`) and `text/event-stream` (`stream: true`: `sources`, `token`, `done`, `error`), `SourceCitation` examples, `x-limits`, `x-sse-events`, and error responses (`400`, `404`, `422`, `429`, `500`, `503`), verifying parity with `specs/rag-query-api/spec.md`.
+- [x] 2.5 Author system health operation (`GET /api/v1/health`) with `200 OK` (`ok` / `degraded`) and `503 Service Unavailable` (`unhealthy`) responses covering `postgres`, `redis`, `s3`, `qdrant`, `llm`, `embeddings`, and `reranker`, verifying parity with `specs/system-health-api/spec.md`.
+
+## 3. Contract & Spec Verification (`docketeer-store`)
+
+- [x] 3.1 Run Redocly OpenAPI 3.1 lint (`npx -y @redocly/cli lint contracts/openapi.yaml` from `docketeer-store`) and verify exit code `0` with zero errors and zero warnings.
+- [x] 3.2 Run OpenSpec strict validation (`openspec validate api-contract --strict --store docketeer-store`) and verify the change passes with zero errors or warnings.
+- [x] 3.3 Run a dry-run TypeScript type generation check (`npx -y openapi-typescript contracts/openapi.yaml --output /tmp/docketeer-schema.d.ts`) to confirm `contracts/openapi.yaml` compiles cleanly for `docketeer-frontend`, then remove the temporary output file.

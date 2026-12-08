@@ -1,0 +1,1886 @@
+openapi: 3.1.0
+info:
+  title: Docketeer RAG API
+  version: 1.0.0
+  summary: Private, horizontally scalable RAG ingestion and retrieval API.
+  description: |
+    Authoritative OpenAPI 3.1.0 contract for the **docketeer** platform.
+
+    Serves as the single source of truth shared between `docketeer-backend` (FastAPI + Pydantic v2)
+    and `docketeer-frontend` (React + TypeScript via `openapi-typescript`).
+
+    ### Key Capabilities
+    - **Collections**: Lightweight logical workspace isolation (`collection_id`, always includes `"default"`). No authentication required in v1.
+    - **Document Ingestion**: Asynchronous multipart batch upload (`202 Accepted`) with collection-scoped SHA-256 deduplication, 7-stage lifecycle tracking (`queued | parsing | chunking | embedding | indexing | ready | failed`), cursor pagination, and clean cross-store deletion across SeaweedFS (S3), PostgreSQL, and Qdrant.
+    - **Real-Time Pipeline Events**: Server-Sent Events (`GET /api/v1/events`) for live ingestion status and progress updates, plus lightweight REST polling fallback (`GET /api/v1/documents/{document_id}/status`).
+    - **RAG Query & Retrieval**: Hybrid retrieval and grounded generation (`POST /api/v1/query`) supporting synchronous JSON (`stream: false`) and SSE token streaming (`stream: true`) with verifiable `SourceCitation` provenance.
+    - **System Health**: Liveness and per-dependency readiness diagnostics (`GET /api/v1/health`).
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: /
+    description: Same-origin reverse proxy (Nginx / Kubernetes Ingress)
+  - url: "{scheme}://{host}"
+    description: Direct FastAPI server (configurable host and scheme)
+    variables:
+      scheme:
+        default: http
+        enum:
+          - http
+          - https
+      host:
+        default: 127.0.0.1:8000
+
+security:
+  - {}
+
+x-limits:
+  upload:
+    max_files_per_request: 10
+    max_file_size_bytes: 52428800
+    supported_extensions:
+      - pdf
+      - docx
+      - pptx
+      - txt
+      - md
+      - png
+      - jpg
+  pagination:
+    default_limit: 20
+    max_limit: 100
+  polling:
+    recommended_poll_interval_seconds: 2
+  sse:
+    heartbeat_interval_seconds: 15
+  query:
+    max_query_length_chars: 4000
+    default_top_k: 6
+    max_top_k: 20
+    max_document_ids: 100
+    max_history_turns: 20
+    max_history_message_chars: 4000
+  collections:
+    id_pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    max_name_length: 100
+    max_description_length: 500
+
+tags:
+  - name: collections
+    description: Lightweight logical document collections (no authentication required in v1).
+  - name: documents
+    description: Asynchronous multi-format document ingestion, status tracking, listing, and cross-store deletion.
+  - name: events
+    description: Real-time Server-Sent Events (SSE) stream for ingestion pipeline progress.
+  - name: query
+    description: Retrieval-Augmented Generation (RAG) querying with hybrid search, citations, and streaming.
+  - name: system
+    description: Service liveness and per-dependency readiness diagnostics.
+
+paths:
+  /api/v1/collections:
+    get:
+      operationId: listCollections
+      summary: List all document collections
+      description: |
+        Returns all logical collections available in Docketeer. The built-in `"default"`
+        collection is always present on a fresh deployment. No authentication is required in v1.
+      tags:
+        - collections
+      responses:
+        "200":
+          description: List of collections including the built-in `"default"` collection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CollectionListResponse"
+              examples:
+                defaultAndLegal:
+                  summary: Default and Legal collections
+                  value:
+                    items:
+                      - collection_id: default
+                        name: Default
+                        description: Built-in default document collection.
+                        document_count: 15
+                        created_at: "2026-12-08T15:00:00Z"
+                      - collection_id: legal
+                        name: Legal & Compliance
+                        description: Master service agreements, NDAs, and regulatory filings.
+                        document_count: 42
+                        created_at: "2026-12-08T16:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      operationId: createCollection
+      summary: Create a new document collection
+      description: |
+        Creates a new logical collection for grouping documents and scoping RAG queries.
+        Returns `409 Conflict` if `collection_id` already exists (including `"default"`).
+        No authentication is required in v1.
+      tags:
+        - collections
+      x-limits:
+        id_pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+        max_name_length: 100
+        max_description_length: 500
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CollectionCreateRequest"
+            examples:
+              createLegal:
+                summary: Create a Legal & Compliance collection
+                value:
+                  collection_id: legal
+                  name: Legal & Compliance
+                  description: Master service agreements, NDAs, and regulatory filings.
+      responses:
+        "201":
+          description: Collection created with `document_count` initialized to `0`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Collection"
+              examples:
+                createdCollection:
+                  summary: Newly created collection
+                  value:
+                    collection_id: legal
+                    name: Legal & Compliance
+                    description: Master service agreements, NDAs, and regulatory filings.
+                    document_count: 0
+                    created_at: "2026-12-08T16:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/documents:
+    post:
+      operationId: uploadDocuments
+      summary: Upload one or more documents for asynchronous RAG ingestion
+      description: |
+        Accepts a multipart batch of 1 to 10 documents (`files` form field; clients using `files[]`
+        semantics send repeated `files` parts) targeting `collection_id` (default `"default"`).
+
+        **Supported formats:** `pdf`, `docx`, `pptx`, `txt`, `md`, `png`, `jpg`.
+
+        **Collection-scoped SHA-256 deduplication:** Each file's SHA-256 digest is checked against
+        existing non-`failed` documents in the same `collection_id`. Matches return the existing
+        `document_id` and current `status` with `deduplicated: true` without re-enqueueing.
+        Previously `failed` documents are not treated as duplicates so re-uploads retry cleanly.
+      tags:
+        - documents
+      x-limits:
+        max_files_per_request: 10
+        max_file_size_bytes: 52428800
+        supported_extensions:
+          - pdf
+          - docx
+          - pptx
+          - txt
+          - md
+          - png
+          - jpg
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - files
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  description: One to ten document files in supported formats (`pdf`, `docx`, `pptx`, `txt`, `md`, `png`, `jpg`).
+                  items:
+                    type: string
+                    format: binary
+                collection_id:
+                  type: string
+                  pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+                  default: default
+                  description: Target collection identifier (defaults to `"default"`).
+                  example: legal
+      responses:
+        "202":
+          description: Files validated and accepted for asynchronous ingestion or deduplicated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentUploadResponse"
+              examples:
+                mixedBatch:
+                  summary: Batch with one newly queued file and one SHA-256 duplicate
+                  value:
+                    items:
+                      - document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                        filename: msa-2026-signed.pdf
+                        collection_id: legal
+                        status: queued
+                        deduplicated: false
+                      - document_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+                        filename: security-addendum-v2.docx
+                        collection_id: legal
+                        status: ready
+                        deduplicated: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+    get:
+      operationId: listDocuments
+      summary: List ingested documents with cursor pagination and filters
+      description: |
+        Returns documents ordered newest first using opaque cursor pagination (`limit`, `cursor`)
+        with optional filtering by `collection_id` and `status`.
+      tags:
+        - documents
+      x-limits:
+        default_limit: 20
+        max_limit: 100
+      parameters:
+        - $ref: "#/components/parameters/CollectionIdQuery"
+        - $ref: "#/components/parameters/DocumentStatusFilter"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/CursorQuery"
+      responses:
+        "200":
+          description: Paginated list of document summaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentListResponse"
+              examples:
+                paginatedDocuments:
+                  summary: First page of documents in the legal collection
+                  value:
+                    items:
+                      - document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                        collection_id: legal
+                        filename: msa-2026-signed.pdf
+                        content_type: application/pdf
+                        file_size_bytes: 2483920
+                        status: ready
+                        page_count: 28
+                        chunk_count: 114
+                        created_at: "2026-12-08T16:10:00Z"
+                        updated_at: "2026-12-08T16:10:42Z"
+                      - document_id: 550e8400-e29b-41d4-a716-446655440000
+                        collection_id: legal
+                        filename: scanned-invoice-042.png
+                        content_type: image/png
+                        file_size_bytes: 612480
+                        status: parsing
+                        page_count: null
+                        chunk_count: null
+                        created_at: "2026-12-08T16:11:10Z"
+                        updated_at: "2026-12-08T16:11:12Z"
+                    next_cursor: eyJ0cyI6MTc2NTIwMDY3MC4wLCJpZCI6IjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMCJ9
+                    has_more: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/documents/{document_id}:
+    get:
+      operationId: getDocument
+      summary: Get full document metadata and ingestion diagnostics
+      description: |
+        Returns full document metadata including SHA-256 digest, `page_count`, `chunk_count`,
+        lifecycle timestamps, current `status`, and structured `error` details when `status` is `failed`.
+      tags:
+        - documents
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      responses:
+        "200":
+          description: Full document metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentDetail"
+              examples:
+                readyDocument:
+                  summary: Indexed ready document
+                  value:
+                    document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                    collection_id: legal
+                    filename: msa-2026-signed.pdf
+                    content_type: application/pdf
+                    file_size_bytes: 2483920
+                    sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+                    status: ready
+                    page_count: 28
+                    chunk_count: 114
+                    created_at: "2026-12-08T16:10:00Z"
+                    updated_at: "2026-12-08T16:10:42Z"
+                    completed_at: "2026-12-08T16:10:42Z"
+                    error: null
+                failedDocument:
+                  summary: Failed document with structured error
+                  value:
+                    document_id: 8d2f4e1a-7c90-4b3a-912c-88a5b9d12c34
+                    collection_id: legal
+                    filename: locked-contract.pdf
+                    content_type: application/pdf
+                    file_size_bytes: 418900
+                    sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                    status: failed
+                    page_count: null
+                    chunk_count: null
+                    created_at: "2026-12-08T16:12:00Z"
+                    updated_at: "2026-12-08T16:12:03Z"
+                    completed_at: "2026-12-08T16:12:03Z"
+                    error:
+                      code: ENCRYPTED_DOCUMENT
+                      message: Document is password-protected and cannot be parsed.
+                      details:
+                        filename: locked-contract.pdf
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    delete:
+      operationId: deleteDocument
+      summary: Delete a document cleanly across S3, PostgreSQL, and Qdrant
+      description: |
+        Permanently removes the document and all derived artifacts across every backing store:
+        raw and parsed objects in SeaweedFS (S3), document and chunk metadata in PostgreSQL,
+        and all indexed vector points in Qdrant.
+      tags:
+        - documents
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      responses:
+        "204":
+          description: Document and all associated blobs, metadata, and vectors deleted.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/documents/{document_id}/status:
+    get:
+      operationId: getDocumentStatus
+      summary: Poll lightweight document ingestion status
+      description: |
+        Lightweight polling fallback endpoint returning the document's current lifecycle stage,
+        optional completion percentage, and `error` if failed. Includes an optional `Retry-After`
+        header when the document is in a non-terminal stage (`queued`, `parsing`, `chunking`,
+        `embedding`, `indexing`).
+      tags:
+        - documents
+      x-limits:
+        recommended_poll_interval_seconds: 2
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      responses:
+        "200":
+          description: Current lightweight document ingestion status.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentStatusResponse"
+              examples:
+                inProgress:
+                  summary: Document currently embedding
+                  value:
+                    document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                    status: embedding
+                    progress: 65.0
+                    updated_at: "2026-12-08T16:10:25Z"
+                    error: null
+                terminalReady:
+                  summary: Document ready for querying
+                  value:
+                    document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                    status: ready
+                    progress: 100.0
+                    updated_at: "2026-12-08T16:10:42Z"
+                    error: null
+                terminalFailed:
+                  summary: Document failed during parsing
+                  value:
+                    document_id: 8d2f4e1a-7c90-4b3a-912c-88a5b9d12c34
+                    status: failed
+                    progress: null
+                    updated_at: "2026-12-08T16:12:03Z"
+                    error:
+                      code: PARSER_FAILED
+                      message: OCR engine failed on corrupted page stream.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/events:
+    get:
+      operationId: streamPipelineEvents
+      summary: Stream real-time ingestion pipeline events via SSE
+      description: |
+        Opens a Server-Sent Events (`text/event-stream`) stream emitting real-time document
+        lifecycle transitions (`document.status_changed`), incremental stage progress
+        (`document.progress`), and periodic keepalives (`heartbeat`).
+
+        Clients reconnecting after a transient drop may send `Last-Event-ID` for best-effort
+        replay, or reconcile missed transitions via `GET /api/v1/documents` and
+        `GET /api/v1/documents/{document_id}/status`.
+      tags:
+        - events
+      x-limits:
+        heartbeat_interval_seconds: 15
+      x-sse-events:
+        document.status_changed:
+          $ref: "#/components/schemas/DocumentStatusChangedEvent"
+        document.progress:
+          $ref: "#/components/schemas/DocumentProgressEvent"
+        heartbeat:
+          $ref: "#/components/schemas/HeartbeatEvent"
+      parameters:
+        - $ref: "#/components/parameters/CollectionIdQuery"
+        - $ref: "#/components/parameters/LastEventIdHeader"
+      responses:
+        "200":
+          description: Active Server-Sent Events stream of ingestion pipeline updates.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoCache"
+            X-Accel-Buffering:
+              $ref: "#/components/headers/XAccelBuffering"
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/PipelineEvent"
+              examples:
+                statusChanged:
+                  summary: Document transitioned from parsing to chunking
+                  value:
+                    event: document.status_changed
+                    event_id: 1765200012345-0
+                    timestamp: "2026-12-08T16:10:15Z"
+                    document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                    collection_id: legal
+                    previous_status: parsing
+                    status: chunking
+                    error: null
+                progressUpdate:
+                  summary: Incremental OCR parsing progress
+                  value:
+                    event: document.progress
+                    event_id: 1765200018910-0
+                    timestamp: "2026-12-08T16:10:22Z"
+                    document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                    collection_id: legal
+                    stage: parsing
+                    processed_units: 18
+                    total_units: 28
+                    percent: 64.3
+                heartbeat:
+                  summary: Keepalive heartbeat
+                  value:
+                    event: heartbeat
+                    timestamp: "2026-12-08T16:10:30Z"
+                    server_time_ms: 1765206630000
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/query:
+    post:
+      operationId: executeRagQuery
+      summary: Execute a RAG query with hybrid retrieval, reranking, and citations
+      description: |
+        Retrieves relevant chunks via hybrid dense + BM25 sparse search and optional reranking,
+        then generates a grounded answer with verifiable `SourceCitation` entries.
+
+        - When `stream` is `true` (default), returns `200 OK` with `text/event-stream` emitting
+          `sources`, zero or more `token` events, and a terminal `done` or `error` event.
+        - When `stream` is `false`, returns `200 OK` with `application/json` (`QueryResponse`).
+      tags:
+        - query
+      x-limits:
+        max_query_length_chars: 4000
+        default_top_k: 6
+        max_top_k: 20
+        max_document_ids: 100
+        max_history_turns: 20
+        max_history_message_chars: 4000
+      x-sse-events:
+        sources:
+          $ref: "#/components/schemas/QuerySourcesEvent"
+        token:
+          $ref: "#/components/schemas/QueryTokenEvent"
+        done:
+          $ref: "#/components/schemas/QueryDoneEvent"
+        error:
+          $ref: "#/components/schemas/QueryErrorEvent"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueryRequest"
+            examples:
+              streamingQuery:
+                summary: Streaming query scoped to the legal collection
+                value:
+                  query: What are the data retention and breach notification timelines in the 2026 MSA?
+                  collection_id: legal
+                  top_k: 6
+                  stream: true
+                  history:
+                    - role: user
+                      content: Which agreement governs our EU customer data?
+                    - role: assistant
+                      content: The 2026 Master Service Agreement (`msa-2026-signed.pdf`) governs EU customer data processing.
+              synchronousQuery:
+                summary: Non-streaming JSON query scoped to one document
+                value:
+                  query: Summarize the breach notification timeline.
+                  collection_id: legal
+                  document_ids:
+                    - 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                  top_k: 4
+                  stream: false
+      responses:
+        "200":
+          description: Grounded RAG answer returned either as JSON (`stream=false`) or SSE (`stream=true`).
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoCache"
+            X-Accel-Buffering:
+              $ref: "#/components/headers/XAccelBuffering"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryResponse"
+              examples:
+                synchronousAnswer:
+                  summary: Complete JSON answer with citations
+                  value:
+                    query_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                    answer: "Under Section 9.3 of `msa-2026-signed.pdf` (p. 14), confirmed security breaches must be reported within **48 hours**."
+                    sources:
+                      - document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                        filename: msa-2026-signed.pdf
+                        page_number: 14
+                        section: Section 9 > 9.3 Security Breach Notification
+                        excerpt: "Provider shall notify Customer without undue delay and in no event later than 48 hours after confirming a Personal Data Breach."
+                        score: 0.942
+                        chunk_index: 53
+                    model: qwen2.5:7b-instruct
+                    usage:
+                      prompt_tokens: 1840
+                      completion_tokens: 142
+                      total_tokens: 1982
+                      latency_ms: 1620
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/QueryStreamEvent"
+              examples:
+                sourcesEvent:
+                  summary: Initial retrieved sources event
+                  value:
+                    event: sources
+                    query_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                    sources:
+                      - document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                        filename: msa-2026-signed.pdf
+                        page_number: 14
+                        section: Section 9 > 9.3 Security Breach Notification
+                        excerpt: "Provider shall notify Customer without undue delay and in no event later than 48 hours after confirming a Personal Data Breach."
+                        score: 0.942
+                        chunk_index: 53
+                tokenEvent:
+                  summary: Generated token delta
+                  value:
+                    event: token
+                    delta: "within **48 hours**"
+                    index: 12
+                doneEvent:
+                  summary: Stream completion event
+                  value:
+                    event: done
+                    query_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                    finish_reason: stop
+                    model: qwen2.5:7b-instruct
+                    usage:
+                      prompt_tokens: 1840
+                      completion_tokens: 142
+                      total_tokens: 1982
+                      latency_ms: 1620
+                errorEvent:
+                  summary: Mid-stream downstream failure event
+                  value:
+                    event: error
+                    error:
+                      code: MODEL_UNAVAILABLE
+                      message: Upstream LLM connection was interrupted while streaming.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      summary: System liveness and per-dependency health check
+      description: |
+        Reports overall service status (`ok`, `degraded`, or `unhealthy`) and diagnostic
+        status for each backing dependency (`postgres`, `redis`, `s3`, `qdrant`, `llm`,
+        `embeddings`, `reranker`). Returns `200 OK` when healthy or degraded (e.g., optional
+        reranker disabled in CPU dev mode) and `503 Service Unavailable` when any critical
+        dependency is unreachable.
+      tags:
+        - system
+      responses:
+        "200":
+          description: Service is operational (`ok`) or running with degraded/disabled optional dependencies (`degraded`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              examples:
+                allHealthy:
+                  summary: All dependencies healthy
+                  value:
+                    status: ok
+                    version: 1.0.0
+                    timestamp: "2026-12-08T16:15:00Z"
+                    dependencies:
+                      postgres:
+                        status: ok
+                        latency_ms: 2.1
+                        message: null
+                      redis:
+                        status: ok
+                        latency_ms: 0.9
+                        message: null
+                      s3:
+                        status: ok
+                        latency_ms: 5.4
+                        message: null
+                      qdrant:
+                        status: ok
+                        latency_ms: 3.2
+                        message: null
+                      llm:
+                        status: ok
+                        latency_ms: 18.5
+                        message: null
+                      embeddings:
+                        status: ok
+                        latency_ms: 11.0
+                        message: null
+                      reranker:
+                        status: ok
+                        latency_ms: 9.4
+                        message: null
+                degradedOptionalReranker:
+                  summary: Degraded because optional reranker is disabled in CPU dev mode
+                  value:
+                    status: degraded
+                    version: 1.0.0
+                    timestamp: "2026-12-08T16:15:00Z"
+                    dependencies:
+                      postgres:
+                        status: ok
+                        latency_ms: 2.1
+                        message: null
+                      redis:
+                        status: ok
+                        latency_ms: 0.9
+                        message: null
+                      s3:
+                        status: ok
+                        latency_ms: 5.4
+                        message: null
+                      qdrant:
+                        status: ok
+                        latency_ms: 3.2
+                        message: null
+                      llm:
+                        status: ok
+                        latency_ms: 24.0
+                        message: null
+                      embeddings:
+                        status: ok
+                        latency_ms: 14.3
+                        message: null
+                      reranker:
+                        status: disabled
+                        latency_ms: null
+                        message: Reranker disabled via RERANKER_ENABLED=false
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/HealthUnavailable"
+
+components:
+  parameters:
+    CollectionIdQuery:
+      name: collection_id
+      in: query
+      required: false
+      description: Optional collection identifier used to filter results or events.
+      schema:
+        type: string
+        pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+        example: legal
+    DocumentIdPath:
+      name: document_id
+      in: path
+      required: true
+      description: Unique UUID identifier of the document.
+      schema:
+        type: string
+        format: uuid
+        example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+    DocumentStatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Filter documents by their current ingestion lifecycle status.
+      schema:
+        $ref: "#/components/schemas/DocumentStatus"
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items to return per page (default 20, max 100).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+        example: 20
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque pagination cursor returned by a previous list response.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 512
+        example: eyJ0cyI6MTc2NTIwMDAwMC41LCJpZCI6IjNmYTg1ZjY0LTU3MTctNDU2Mi1iM2ZjLTJjOTYzZjY2YWZhNiJ9
+    LastEventIdHeader:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: |
+        Standard SSE reconnection header identifying the last event ID received by the client.
+        The server performs best-effort replay if recent events remain buffered; otherwise clients
+        should reconcile state via `GET /api/v1/documents` or `GET /api/v1/documents/{document_id}/status`.
+      schema:
+        type: string
+        example: 1765200012345-0
+
+  headers:
+    RetryAfter:
+      description: Recommended polling delay in seconds while document ingestion is still in progress.
+      schema:
+        type: integer
+        minimum: 1
+        example: 2
+    CacheControlNoCache:
+      description: Disables intermediate HTTP caching for Server-Sent Events streams.
+      schema:
+        type: string
+        example: no-cache
+    XAccelBuffering:
+      description: Disables response buffering in Nginx and compatible reverse proxies for SSE.
+      schema:
+        type: string
+        example: "no"
+
+  responses:
+    BadRequest:
+      description: Malformed request parameters, invalid cursor, or invalid file payload.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            invalidCursor:
+              summary: Malformed pagination cursor
+              value:
+                code: INVALID_CURSOR
+                message: The supplied pagination cursor is malformed or expired.
+                details:
+                  cursor: "invalid-base64"
+            emptyFile:
+              summary: Empty uploaded file
+              value:
+                code: EMPTY_FILE
+                message: Uploaded file 'notes.pdf' is empty (0 bytes).
+                details:
+                  filename: notes.pdf
+    NotFound:
+      description: Requested collection or document does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            documentNotFound:
+              summary: Document not found
+              value:
+                code: DOCUMENT_NOT_FOUND
+                message: Document '3fa85f64-5717-4562-b3fc-2c963f66afa6' was not found.
+                details:
+                  document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+            collectionNotFound:
+              summary: Collection not found
+              value:
+                code: COLLECTION_NOT_FOUND
+                message: Collection 'unknown-workspace' does not exist.
+                details:
+                  collection_id: unknown-workspace
+    Conflict:
+      description: Resource conflict such as creating a collection with an existing identifier.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            collectionExists:
+              summary: Collection already exists
+              value:
+                code: COLLECTION_ALREADY_EXISTS
+                message: Collection 'legal' already exists.
+                details:
+                  collection_id: legal
+    PayloadTooLarge:
+      description: Uploaded file exceeds maximum file size (50 MiB) or batch exceeds maximum file count (10).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            fileTooLarge:
+              summary: File exceeds 50 MiB limit
+              value:
+                code: FILE_TOO_LARGE
+                message: File 'archive.pdf' exceeds the maximum allowed size of 52428800 bytes.
+                details:
+                  filename: archive.pdf
+                  max_file_size_bytes: 52428800
+            tooManyFiles:
+              summary: Batch exceeds 10 files limit
+              value:
+                code: TOO_MANY_FILES
+                message: Batch upload accepts at most 10 files per request.
+                details:
+                  received: 14
+                  max_files_per_request: 10
+    UnsupportedMediaType:
+      description: Uploaded file format or MIME type is not among the supported document types.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unsupportedFormat:
+              summary: Unsupported file format
+              value:
+                code: INVALID_FILE_TYPE
+                message: File 'archive.zip' has unsupported media type 'application/zip'.
+                details:
+                  filename: archive.zip
+                  supported_extensions:
+                    - pdf
+                    - docx
+                    - pptx
+                    - txt
+                    - md
+                    - png
+                    - jpg
+    UnprocessableEntity:
+      description: Request syntax was valid but failed schema or business validation rules.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            validationError:
+              summary: Validation error
+              value:
+                code: VALIDATION_ERROR
+                message: Request validation failed for one or more fields.
+                details:
+                  field: top_k
+                  reason: Input should be less than or equal to 20
+    TooManyRequests:
+      description: Request rejected because downstream model or API rate limits were exceeded.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            rateLimited:
+              summary: Model provider rate limit exceeded
+              value:
+                code: RATE_LIMITED
+                message: Inference rate limit exceeded. Retry after the indicated delay.
+                details:
+                  retry_after_seconds: 2
+    InternalServerError:
+      description: Unexpected server error while processing the request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            internalError:
+              summary: Unexpected internal error
+              value:
+                code: INTERNAL_ERROR
+                message: An unexpected internal error occurred.
+    ServiceUnavailable:
+      description: Required downstream service (Qdrant, LLM, embeddings, reranker, or storage) is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            modelUnavailable:
+              summary: Local or cloud LLM backend unreachable
+              value:
+                code: MODEL_UNAVAILABLE
+                message: Configured LLM provider is currently unreachable.
+                details:
+                  provider: ollama
+            vectorStoreUnavailable:
+              summary: Qdrant unreachable
+              value:
+                code: VECTOR_STORE_UNAVAILABLE
+                message: Vector store 'qdrant' did not respond within timeout.
+    HealthUnavailable:
+      description: One or more critical backing dependencies are unreachable (`status` is `unhealthy`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/HealthResponse"
+          examples:
+            unhealthyQdrant:
+              summary: Critical dependency Qdrant is unreachable
+              value:
+                status: unhealthy
+                version: 1.0.0
+                timestamp: "2026-12-08T16:15:00Z"
+                dependencies:
+                  postgres:
+                    status: ok
+                    latency_ms: 2.0
+                    message: null
+                  redis:
+                    status: ok
+                    latency_ms: 0.8
+                    message: null
+                  s3:
+                    status: ok
+                    latency_ms: 4.9
+                    message: null
+                  qdrant:
+                    status: unavailable
+                    latency_ms: null
+                    message: Connection refused on qdrant:6334
+                  llm:
+                    status: ok
+                    latency_ms: 19.2
+                    message: null
+                  embeddings:
+                    status: ok
+                    latency_ms: 12.1
+                    message: null
+                  reranker:
+                    status: ok
+                    latency_ms: 8.7
+                    message: null
+
+  schemas:
+    ErrorCode:
+      type: string
+      description: Machine-readable error code returned across all 4xx/5xx responses and failed document states.
+      enum:
+        - VALIDATION_ERROR
+        - INVALID_FILE_TYPE
+        - FILE_TOO_LARGE
+        - TOO_MANY_FILES
+        - EMPTY_FILE
+        - ENCRYPTED_DOCUMENT
+        - INVALID_CURSOR
+        - COLLECTION_NOT_FOUND
+        - COLLECTION_ALREADY_EXISTS
+        - DOCUMENT_NOT_FOUND
+        - RATE_LIMITED
+        - PARSER_FAILED
+        - EMBEDDING_FAILED
+        - VECTOR_STORE_UNAVAILABLE
+        - MODEL_UNAVAILABLE
+        - INTERNAL_ERROR
+
+    Error:
+      type: object
+      description: Unified error response envelope used by every 4xx/5xx response, failed document status, and SSE error event.
+      required:
+        - code
+        - message
+      properties:
+        code:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+          description: Human-readable explanation of the error.
+          example: Document '3fa85f64-5717-4562-b3fc-2c963f66afa6' was not found.
+        details:
+          anyOf:
+            - type: object
+              additionalProperties: true
+            - type: "null"
+          description: Optional structured diagnostic metadata.
+
+    DocumentStatus:
+      type: string
+      description: |
+        7-stage asynchronous document ingestion lifecycle:
+        `queued` -> `parsing` -> `chunking` -> `embedding` -> `indexing` -> `ready` | `failed`.
+      enum:
+        - queued
+        - parsing
+        - chunking
+        - embedding
+        - indexing
+        - ready
+        - failed
+
+    Collection:
+      type: object
+      description: Logical document collection providing lightweight workspace isolation in v1.
+      required:
+        - collection_id
+        - name
+        - description
+        - document_count
+        - created_at
+      properties:
+        collection_id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          description: Unique slug identifier for the collection (e.g. `"default"`, `"legal"`).
+          example: legal
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Human-readable display name.
+          example: Legal & Compliance
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+          description: Optional collection description.
+          example: Master service agreements, NDAs, and regulatory filings.
+        document_count:
+          type: integer
+          minimum: 0
+          description: Current number of documents belonging to this collection.
+          example: 42
+        created_at:
+          type: string
+          format: date-time
+          description: UTC timestamp when the collection was created.
+          example: "2026-12-08T16:00:00Z"
+
+    CollectionCreateRequest:
+      type: object
+      description: Request payload to create a new document collection.
+      required:
+        - name
+      properties:
+        collection_id:
+          type:
+            - string
+            - "null"
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          description: Optional explicit slug identifier; derived from `name` if omitted.
+          example: legal
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Human-readable display name for the collection.
+          example: Legal & Compliance
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+          description: Optional description of the collection's contents.
+          example: Master service agreements, NDAs, and regulatory filings.
+
+    CollectionListResponse:
+      type: object
+      description: Response envelope listing all collections (always includes `"default"`).
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Collection"
+
+    DocumentUploadItem:
+      type: object
+      description: Per-file acceptance result returned by `POST /api/v1/documents`.
+      required:
+        - document_id
+        - filename
+        - collection_id
+        - status
+        - deduplicated
+      properties:
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        filename:
+          type: string
+          example: msa-2026-signed.pdf
+        collection_id:
+          type: string
+          example: legal
+        status:
+          $ref: "#/components/schemas/DocumentStatus"
+        deduplicated:
+          type: boolean
+          description: |
+            `true` when a non-failed document with the same SHA-256 digest already existed in
+            `collection_id` and was returned without re-enqueueing; `false` for newly queued files.
+          example: false
+
+    DocumentUploadResponse:
+      type: object
+      description: Batch upload acknowledgement containing per-file ingestion status.
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/DocumentUploadItem"
+
+    DocumentListItem:
+      type: object
+      description: Summary metadata item returned in paginated document listings.
+      required:
+        - document_id
+        - collection_id
+        - filename
+        - content_type
+        - file_size_bytes
+        - status
+        - page_count
+        - chunk_count
+        - created_at
+        - updated_at
+      properties:
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        collection_id:
+          type: string
+          example: legal
+        filename:
+          type: string
+          example: msa-2026-signed.pdf
+        content_type:
+          type: string
+          example: application/pdf
+        file_size_bytes:
+          type: integer
+          minimum: 1
+          example: 2483920
+        status:
+          $ref: "#/components/schemas/DocumentStatus"
+        page_count:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          example: 28
+        chunk_count:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          example: 114
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:42Z"
+
+    DocumentListResponse:
+      type: object
+      description: Cursor-paginated list of documents ordered newest first.
+      required:
+        - items
+        - next_cursor
+        - has_more
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocumentListItem"
+        next_cursor:
+          type:
+            - string
+            - "null"
+          description: Opaque cursor to fetch the next page, or `null` if no further pages exist.
+          example: eyJ0cyI6MTc2NTIwMDAwMC41LCJpZCI6IjNmYTg1ZjY0LTU3MTctNDU2Mi1iM2ZjLTJjOTYzZjY2YWZhNiJ9
+        has_more:
+          type: boolean
+          description: Indicates whether additional items are available beyond this page.
+          example: true
+
+    DocumentDetail:
+      type: object
+      description: Full metadata and ingestion diagnostics for a single document.
+      required:
+        - document_id
+        - collection_id
+        - filename
+        - content_type
+        - file_size_bytes
+        - sha256
+        - status
+        - page_count
+        - chunk_count
+        - created_at
+        - updated_at
+        - completed_at
+        - error
+      properties:
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        collection_id:
+          type: string
+          example: legal
+        filename:
+          type: string
+          example: msa-2026-signed.pdf
+        content_type:
+          type: string
+          example: application/pdf
+        file_size_bytes:
+          type: integer
+          minimum: 1
+          example: 2483920
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+          description: Lowercase hex SHA-256 digest of the uploaded file bytes.
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        status:
+          $ref: "#/components/schemas/DocumentStatus"
+        page_count:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          description: Extracted page count once parsing finishes; `null` beforehand.
+          example: 28
+        chunk_count:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          description: Indexed chunk count once chunking/indexing finishes; `null` beforehand.
+          example: 114
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:42Z"
+        completed_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: UTC timestamp when the document reached a terminal state (`ready` or `failed`).
+          example: "2026-12-08T16:10:42Z"
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/Error"
+            - type: "null"
+          description: Structured failure details when `status` is `failed`; otherwise `null`.
+
+    DocumentStatusResponse:
+      type: object
+      description: Lightweight status payload returned by `GET /api/v1/documents/{document_id}/status`.
+      required:
+        - document_id
+        - status
+        - progress
+        - updated_at
+        - error
+      properties:
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        status:
+          $ref: "#/components/schemas/DocumentStatus"
+        progress:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          maximum: 100
+          description: Optional stage completion percentage (0-100) while non-terminal.
+          example: 65.0
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:25Z"
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/Error"
+            - type: "null"
+          description: Structured failure details when `status` is `failed`; otherwise `null`.
+
+    DocumentStatusChangedEvent:
+      type: object
+      description: "SSE payload emitted on `event: document.status_changed` whenever a document changes lifecycle stage."
+      required:
+        - event
+        - event_id
+        - timestamp
+        - document_id
+        - collection_id
+        - previous_status
+        - status
+      properties:
+        event:
+          type: string
+          const: document.status_changed
+        event_id:
+          type: string
+          example: 1765200012345-0
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:15Z"
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        collection_id:
+          type: string
+          example: legal
+        previous_status:
+          anyOf:
+            - $ref: "#/components/schemas/DocumentStatus"
+            - type: "null"
+        status:
+          $ref: "#/components/schemas/DocumentStatus"
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/Error"
+            - type: "null"
+
+    DocumentProgressEvent:
+      type: object
+      description: "SSE payload emitted on `event: document.progress` during long-running OCR or batch embedding stages."
+      required:
+        - event
+        - event_id
+        - timestamp
+        - document_id
+        - collection_id
+        - stage
+        - processed_units
+        - total_units
+        - percent
+      properties:
+        event:
+          type: string
+          const: document.progress
+        event_id:
+          type: string
+          example: 1765200018910-0
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:22Z"
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        collection_id:
+          type: string
+          example: legal
+        stage:
+          $ref: "#/components/schemas/DocumentStatus"
+        processed_units:
+          type: integer
+          minimum: 0
+          description: Number of pages parsed or chunks embedded so far.
+          example: 18
+        total_units:
+          type: integer
+          minimum: 1
+          description: Total pages or chunks expected in the active stage.
+          example: 28
+        percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          example: 64.3
+
+    HeartbeatEvent:
+      type: object
+      description: "SSE keepalive payload emitted on `event: heartbeat` to prevent idle proxy timeouts."
+      required:
+        - event
+        - timestamp
+        - server_time_ms
+      properties:
+        event:
+          type: string
+          const: heartbeat
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:10:30Z"
+        server_time_ms:
+          type: integer
+          minimum: 0
+          example: 1765206630000
+
+    PipelineEvent:
+      description: Union of all structured SSE event payloads emitted by `GET /api/v1/events`.
+      oneOf:
+        - $ref: "#/components/schemas/DocumentStatusChangedEvent"
+        - $ref: "#/components/schemas/DocumentProgressEvent"
+        - $ref: "#/components/schemas/HeartbeatEvent"
+
+    QueryHistoryMessage:
+      type: object
+      description: Single prior conversation turn supplied for multi-turn RAG query contextualization.
+      required:
+        - role
+        - content
+      properties:
+        role:
+          type: string
+          enum:
+            - user
+            - assistant
+          example: user
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          example: What is the notice period for terminating the MSA?
+
+    QueryRequest:
+      type: object
+      description: Request payload for executing a RAG retrieval and generation query.
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Natural-language question to answer from indexed documents.
+          example: What are the data retention and breach notification timelines in the 2026 MSA?
+        collection_id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          default: default
+          description: Target collection to search; defaults to `"default"`.
+          example: legal
+        document_ids:
+          type:
+            - array
+            - "null"
+          maxItems: 100
+          items:
+            type: string
+            format: uuid
+          description: Optional subset of document IDs within `collection_id` to restrict retrieval.
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 6
+          description: Maximum number of reranked context chunks passed to the LLM.
+          example: 6
+        stream:
+          type: boolean
+          default: true
+          description: When `true` (default), streams `text/event-stream` SSE events; when `false`, returns a single `application/json` response.
+          example: true
+        history:
+          type: array
+          maxItems: 20
+          default: []
+          description: Optional prior conversation turns (chronological, capped at 20 turns).
+          items:
+            $ref: "#/components/schemas/QueryHistoryMessage"
+
+    SourceCitation:
+      type: object
+      description: Verifiable source chunk provenance returned alongside generated answers.
+      required:
+        - document_id
+        - filename
+        - page_number
+        - section
+        - excerpt
+        - score
+        - chunk_index
+      properties:
+        document_id:
+          type: string
+          format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+        filename:
+          type: string
+          example: msa-2026-signed.pdf
+        page_number:
+          type:
+            - integer
+            - "null"
+          minimum: 1
+          description: 1-based page number where the chunk originates, or `null` for non-paginated formats (e.g. Markdown/TXT).
+          example: 14
+        section:
+          type:
+            - string
+            - "null"
+          description: Structural heading hierarchy extracted during parsing (e.g. `"Section 9 > 9.3 Incident Response"`).
+          example: Section 9 > 9.3 Security Breach Notification
+        excerpt:
+          type: string
+          description: Grounded chunk text excerpt presented to the user for verification.
+          example: "Provider shall notify Customer without undue delay and in no event later than 48 hours after confirming a Personal Data Breach."
+        score:
+          type: number
+          description: Final retrieval/reranker relevance score for this chunk.
+          example: 0.942
+        chunk_index:
+          type: integer
+          minimum: 0
+          description: 0-based sequential index of the chunk within the document.
+          example: 53
+
+    QueryUsage:
+      type: object
+      description: Token usage and latency telemetry for a completed RAG query.
+      required:
+        - prompt_tokens
+        - completion_tokens
+        - total_tokens
+        - latency_ms
+      properties:
+        prompt_tokens:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          example: 1840
+        completion_tokens:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          example: 142
+        total_tokens:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          example: 1982
+        latency_ms:
+          type: integer
+          minimum: 0
+          description: End-to-end query latency in milliseconds.
+          example: 1620
+
+    QueryResponse:
+      type: object
+      description: Synchronous JSON response returned by `POST /api/v1/query` when `stream` is `false`.
+      required:
+        - query_id
+        - answer
+        - sources
+        - model
+        - usage
+      properties:
+        query_id:
+          type: string
+          format: uuid
+          example: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        answer:
+          type: string
+          description: Grounded Markdown answer referencing retrieved sources.
+          example: "Under Section 9.3 of `msa-2026-signed.pdf` (p. 14), confirmed security breaches must be reported within **48 hours**, and customer data is retained for **90 days** post-termination unless earlier deletion is requested."
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceCitation"
+        model:
+          type: string
+          description: Identifier of the LLM model that produced the answer.
+          example: qwen2.5:7b-instruct
+        usage:
+          $ref: "#/components/schemas/QueryUsage"
+
+    QuerySourcesEvent:
+      type: object
+      description: "First SSE event (`event: sources`) emitted by `POST /api/v1/query` once hybrid retrieval and reranking complete."
+      required:
+        - event
+        - query_id
+        - sources
+      properties:
+        event:
+          type: string
+          const: sources
+        query_id:
+          type: string
+          format: uuid
+          example: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceCitation"
+
+    QueryTokenEvent:
+      type: object
+      description: "Incremental SSE event (`event: token`) carrying a generated text delta."
+      required:
+        - event
+        - delta
+        - index
+      properties:
+        event:
+          type: string
+          const: token
+        delta:
+          type: string
+          example: "within **48 hours**"
+        index:
+          type: integer
+          minimum: 0
+          example: 12
+
+    QueryDoneEvent:
+      type: object
+      description: "Terminal SSE event (`event: done`) emitted when generation completes cleanly."
+      required:
+        - event
+        - query_id
+        - finish_reason
+        - model
+        - usage
+      properties:
+        event:
+          type: string
+          const: done
+        query_id:
+          type: string
+          format: uuid
+          example: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        finish_reason:
+          type: string
+          enum:
+            - stop
+            - length
+          example: stop
+        model:
+          type: string
+          example: qwen2.5:7b-instruct
+        usage:
+          $ref: "#/components/schemas/QueryUsage"
+
+    QueryErrorEvent:
+      type: object
+      description: "Terminal SSE event (`event: error`) emitted when an error occurs after streaming has started."
+      required:
+        - event
+        - error
+      properties:
+        event:
+          type: string
+          const: error
+        error:
+          $ref: "#/components/schemas/Error"
+
+    QueryStreamEvent:
+      description: Union of all structured SSE event payloads emitted by `POST /api/v1/query` when `stream` is `true`.
+      oneOf:
+        - $ref: "#/components/schemas/QuerySourcesEvent"
+        - $ref: "#/components/schemas/QueryTokenEvent"
+        - $ref: "#/components/schemas/QueryDoneEvent"
+        - $ref: "#/components/schemas/QueryErrorEvent"
+
+    OverallHealthStatus:
+      type: string
+      description: Aggregate service health status.
+      enum:
+        - ok
+        - degraded
+        - unhealthy
+
+    DependencyHealthStatus:
+      type: string
+      description: Status of an individual backing store or inference provider.
+      enum:
+        - ok
+        - degraded
+        - unavailable
+        - disabled
+
+    DependencyHealth:
+      type: object
+      description: Diagnostic status of a single platform dependency.
+      required:
+        - status
+      properties:
+        status:
+          $ref: "#/components/schemas/DependencyHealthStatus"
+        latency_ms:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          description: Observed probe latency in milliseconds when reachable.
+          example: 4.2
+        message:
+          type:
+            - string
+            - "null"
+          description: Optional human-readable diagnostic or degradation reason.
+          example: null
+
+    HealthResponse:
+      type: object
+      description: System liveness and per-dependency readiness report returned by `GET /api/v1/health`.
+      required:
+        - status
+        - version
+        - timestamp
+        - dependencies
+      properties:
+        status:
+          $ref: "#/components/schemas/OverallHealthStatus"
+        version:
+          type: string
+          description: Running API application version.
+          example: 1.0.0
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-08T16:15:00Z"
+        dependencies:
+          type: object
+          required:
+            - postgres
+            - redis
+            - s3
+            - qdrant
+            - llm
+            - embeddings
+            - reranker
+          properties:
+            postgres:
+              $ref: "#/components/schemas/DependencyHealth"
+            redis:
+              $ref: "#/components/schemas/DependencyHealth"
+            s3:
+              $ref: "#/components/schemas/DependencyHealth"
+            qdrant:
+              $ref: "#/components/schemas/DependencyHealth"
+            llm:
+              $ref: "#/components/schemas/DependencyHealth"
+            embeddings:
+              $ref: "#/components/schemas/DependencyHealth"
+            reranker:
+              $ref: "#/components/schemas/DependencyHealth"
