@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "docketeer",
+      "credentials": [
+        {
+          "accessKey": "docketeer",
+          "secretKey": "docketeer-secret"
+        }
+      ],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

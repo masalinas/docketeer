@@ -1,0 +1,131 @@
+# Composable On-Premises NVIDIA GPU overlay (300GB RAM + RTX 5090 32GB VRAM)
+# Usage:
+#   cp .env.gpu.example .env
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build -d --scale worker-parse=2 --scale worker-embed=4
+
+services:
+  vllm:
+    image: vllm/vllm-openai:v0.8.2
+    ipc: host
+    command:
+      - --model
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
+      - --served-model-name
+      - ${LLM_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
+      - --gpu-memory-utilization
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.70}"
+      - --max-model-len
+      - "${VLLM_MAX_MODEL_LEN:-8192}"
+      - --api-key
+      - ${LLM_API_KEY:-docketeer-vllm}
+      - --port
+      - "8000"
+    environment:
+      HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
+    ports:
+      - "${VLLM_PORT:-8001}:8000"
+    volumes:
+      - docketeer_hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+    restart: unless-stopped
+
+  infinity:
+    image: michaelf34/infinity:0.0.76
+    command:
+      - v2
+      - --model-id
+      - ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      - --model-id
+      - ${RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+      - --port
+      - "7997"
+      - --device
+      - ${INFINITY_DEVICE:-cuda}
+      - --batch-size
+      - "${INFINITY_BATCH_SIZE:-32}"
+    ports:
+      - "${INFINITY_PORT:-7997}:7997"
+    volumes:
+      - docketeer_infinity_cache:/app/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/health')\""]
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      retries: 12
+    restart: unless-stopped
+
+  api:
+    environment:
+      QDRANT_PREFER_GRPC: ${QDRANT_PREFER_GRPC:-true}
+      EMBEDDING_PROVIDER: openai_compatible
+      EMBEDDING_BASE_URL: http://infinity:7997
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-infinity}
+      SPARSE_ENCODER: ${SPARSE_ENCODER:-fastembed}
+      LLM_PROVIDER: openai_compatible
+      LLM_BASE_URL: http://vllm:8000/v1
+      LLM_MODEL: ${LLM_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
+      LLM_API_KEY: ${LLM_API_KEY:-docketeer-vllm}
+      RERANKER_PROVIDER: http
+      RERANKER_BASE_URL: http://infinity:7997
+      RERANKER_MODEL: ${RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+      RERANKER_API_KEY: ${RERANKER_API_KEY:-}
+    depends_on:
+      vllm:
+        condition: service_healthy
+      infinity:
+        condition: service_healthy
+
+  worker-parse:
+    build:
+      args:
+        TORCH_INDEX_URL: ${GPU_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
+    environment:
+      PARSE_WORKER_CONCURRENCY: ${PARSE_WORKER_CONCURRENCY:-2}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  worker-embed:
+    environment:
+      QDRANT_PREFER_GRPC: ${QDRANT_PREFER_GRPC:-true}
+      EMBEDDING_PROVIDER: openai_compatible
+      EMBEDDING_BASE_URL: http://infinity:7997
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-infinity}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-64}
+      EMBEDDING_CONCURRENCY: ${EMBEDDING_CONCURRENCY:-4}
+      EMBED_WORKER_CONCURRENCY: ${EMBED_WORKER_CONCURRENCY:-4}
+    depends_on:
+      infinity:
+        condition: service_healthy
+
+volumes:
+  docketeer_hf_cache:
+  docketeer_infinity_cache:
