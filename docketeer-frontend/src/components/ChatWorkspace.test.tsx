@@ -139,4 +139,54 @@ describe("ChatWorkspace", () => {
       "MODEL_UNAVAILABLE: Ollama timed out mid-generation"
     );
   });
+
+  it("lazily creates a persisted chat on first submit, forwards chat_id, and notifies onTurnComplete", async () => {
+    const user = userEvent.setup();
+    const sse = streamFromChunks([
+      'event: sources\ndata: {"event":"sources","query_id":"q-4","sources":[]}\n\n',
+      'event: token\ndata: {"event":"token","delta":"Saved answer.","index":0}\n\n',
+      'event: done\ndata: {"event":"done","query_id":"q-4","finish_reason":"stop","model":"qwen2.5:3b","usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,"latency_ms":90}}\n\n',
+    ]);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    );
+    const onEnsureChat = vi.fn().mockResolvedValue("chat-uuid-123");
+    const onTurnComplete = vi.fn();
+    const onNewChat = vi.fn();
+
+    function PersistentHarness() {
+      const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+      return (
+        <ChatWorkspace
+          collectionId="default"
+          chatId={null}
+          messages={messages}
+          selectedDocuments={[]}
+          onEnsureChat={onEnsureChat}
+          onMessagesChange={setMessages}
+          onTurnComplete={onTurnComplete}
+          onNewChat={onNewChat}
+          onRemoveScopedDocument={vi.fn()}
+          onClearScope={vi.fn()}
+        />
+      );
+    }
+
+    render(<PersistentHarness />);
+
+    await user.type(screen.getByLabelText(/Ask a question/i), "First persisted question");
+    await user.click(screen.getByRole("button", { name: /Send/i }));
+
+    expect(await screen.findByText(/Saved answer\./)).toBeInTheDocument();
+    expect(onEnsureChat).toHaveBeenCalledTimes(1);
+    expect(onTurnComplete).toHaveBeenCalledWith("chat-uuid-123");
+
+    const [, init] = fetchSpy.mock.calls[0]!;
+    const sentBody = JSON.parse(String(init?.body)) as { chat_id?: string | null };
+    expect(sentBody.chat_id).toBe("chat-uuid-123");
+
+    await user.click(screen.getByRole("button", { name: /New chat/i }));
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+  });
 });

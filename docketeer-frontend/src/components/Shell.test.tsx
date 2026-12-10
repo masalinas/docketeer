@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../api/client";
-import type { Collection, HealthResponse } from "../api/types";
+import type { ChatSummary, Collection, HealthResponse } from "../api/types";
 import { CreateCollectionModal } from "./CreateCollectionModal";
 import { HealthBadge } from "./HealthBadge";
 import { Sidebar } from "./Sidebar";
@@ -71,6 +71,85 @@ describe("Shell components: Sidebar, CreateCollectionModal, and HealthBadge", ()
 
     await user.click(screen.getByRole("button", { name: /New collection/i }));
     expect(onOpenCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders persisted chats under active collection with click-to-resume, New chat, and floating Rename/Delete menu only", async () => {
+    const user = userEvent.setup();
+    const onSelectChat = vi.fn();
+    const onNewChat = vi.fn();
+    const onRenameChat = vi.fn();
+    const onDeleteChat = vi.fn();
+
+    const chats: ChatSummary[] = [
+      {
+        chat_id: "chat-1",
+        collection_id: "default",
+        title: "Windowing Summary",
+        message_count: 4,
+        created_at: "2026-12-10T10:00:00Z",
+        updated_at: "2026-12-10T10:05:00Z",
+      },
+      {
+        chat_id: "chat-2",
+        collection_id: "default",
+        title: "Architecture Q&A",
+        message_count: 2,
+        created_at: "2026-12-10T09:00:00Z",
+        updated_at: "2026-12-10T09:10:00Z",
+      },
+    ];
+
+    render(
+      <Sidebar
+        collections={SAMPLE_COLLECTIONS}
+        isLoadingCollections={false}
+        activeCollectionId="default"
+        activeTab="chat"
+        selectedDocumentCount={0}
+        chats={chats}
+        isLoadingChats={false}
+        activeChatId="chat-1"
+        onSelectCollection={vi.fn()}
+        onSelectTab={vi.fn()}
+        onOpenCreateCollection={vi.fn()}
+        onSelectChat={onSelectChat}
+        onNewChat={onNewChat}
+        onRenameChat={onRenameChat}
+        onDeleteChat={onDeleteChat}
+      />
+    );
+
+    // Click New chat button nested under active collection
+    await user.click(screen.getByRole("button", { name: /New chat/i }));
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+
+    // Click second chat to restore it
+    await user.click(screen.getByRole("button", { name: /^Architecture Q&A$/i }));
+    expect(onSelectChat).toHaveBeenCalledWith("chat-2");
+
+    // Open floating menu on first chat and verify strictly 2 items: Rename & Delete
+    await user.click(screen.getByRole("button", { name: /Chat options for Windowing Summary/i }));
+    const menuItems = screen.getAllByRole("menuitem");
+    expect(menuItems.map((el) => el.textContent?.trim())).toEqual(["Rename", "Delete"]);
+
+    // Escape dismisses floating menu cleanly
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    // Re-open menu and rename inline
+    await user.click(screen.getByRole("button", { name: /Chat options for Windowing Summary/i }));
+    await user.click(screen.getByRole("menuitem", { name: /^Rename$/i }));
+    const renameInput = screen.getByLabelText(/Rename chat title/i);
+    expect(renameInput).toHaveValue("Windowing Summary");
+    await user.clear(renameInput);
+    await user.type(renameInput, "Preprocessing Notes{Enter}");
+    expect(onRenameChat).toHaveBeenCalledWith("chat-1", "Preprocessing Notes");
+
+    // Open menu on second chat and click Delete
+    await user.click(screen.getByRole("button", { name: /Chat options for Architecture Q&A/i }));
+    await user.click(screen.getByRole("menuitem", { name: /^Delete$/i }));
+    expect(onDeleteChat).toHaveBeenCalledWith("chat-2");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
   it("submits new collection and preserves input on 409 conflict error", async () => {

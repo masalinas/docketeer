@@ -5,7 +5,7 @@ import {
   Send,
   Sparkles,
   Square,
-  Trash2,
+  SquarePen,
   User,
   X,
 } from "lucide-react";
@@ -36,9 +36,15 @@ export interface ChatMessageItem {
 
 interface ChatWorkspaceProps {
   collectionId: string;
+  chatId?: string | null;
   messages: ChatMessageItem[];
+  isLoadingThread?: boolean;
   selectedDocuments: DocumentListItem[];
+  onEnsureChat?: () => Promise<string>;
   onMessagesChange: (updater: (prev: ChatMessageItem[]) => ChatMessageItem[]) => void;
+  onStreamingChange?: (streaming: boolean) => void;
+  onTurnComplete?: (completedChatId: string | null) => void;
+  onNewChat?: () => void;
   onRemoveScopedDocument: (documentId: string) => void;
   onClearScope: () => void;
 }
@@ -75,9 +81,15 @@ function renderAnswerWithCitations(
 
 export function ChatWorkspace({
   collectionId,
+  chatId = null,
   messages,
+  isLoadingThread = false,
   selectedDocuments,
+  onEnsureChat,
   onMessagesChange,
+  onStreamingChange,
+  onTurnComplete,
+  onNewChat,
   onRemoveScopedDocument,
   onClearScope,
 }: ChatWorkspaceProps) {
@@ -89,10 +101,15 @@ export function ChatWorkspace({
   );
   const abortRef = useRef<AbortController | null>(null);
 
+  const setStreamingState = (streaming: boolean) => {
+    setIsStreaming(streaming);
+    onStreamingChange?.(streaming);
+  };
+
   const handleStop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setIsStreaming(false);
+    setStreamingState(false);
     onMessagesChange((prev) =>
       prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m))
     );
@@ -113,7 +130,7 @@ export function ChatWorkspace({
     const assistantMsgId = `a-${Date.now() + 1}`;
 
     setInput("");
-    setIsStreaming(true);
+    setStreamingState(true);
 
     onMessagesChange((prev) => [
       ...prev,
@@ -136,11 +153,18 @@ export function ChatWorkspace({
       );
     };
 
+    let resolvedChatId: string | null = chatId;
+
     try {
+      if (!resolvedChatId && onEnsureChat) {
+        resolvedChatId = await onEnsureChat();
+      }
+
       await streamRagQuery(
         {
           query: trimmed,
           collection_id: collectionId,
+          chat_id: resolvedChatId,
           document_ids:
             selectedDocuments.length > 0
               ? selectedDocuments.map((d) => d.document_id)
@@ -196,8 +220,9 @@ export function ChatWorkspace({
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
-      setIsStreaming(false);
+      setStreamingState(false);
       patchAssistant((m) => (m.isStreaming ? { ...m, isStreaming: false } : m));
+      onTurnComplete?.(resolvedChatId);
     }
   };
 
@@ -274,11 +299,17 @@ export function ChatWorkspace({
           {messages.length > 0 && !isStreaming && (
             <button
               type="button"
-              onClick={() => onMessagesChange(() => [])}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+              onClick={() => {
+                if (onNewChat) {
+                  onNewChat();
+                } else {
+                  onMessagesChange(() => []);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear chat
+              <SquarePen className="h-3.5 w-3.5" />
+              New chat
             </button>
           )}
         </div>
@@ -286,7 +317,11 @@ export function ChatWorkspace({
 
       {/* Messages area */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
-        {messages.length === 0 ? (
+        {isLoadingThread && messages.length === 0 ? (
+          <div className="mx-auto flex max-w-xl flex-col items-center justify-center py-16 text-center">
+            <p className="text-sm text-slate-500">Loading conversation...</p>
+          </div>
+        ) : messages.length === 0 ? (
           <div className="mx-auto flex max-w-xl flex-col items-center justify-center py-16 text-center">
             <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
               <Sparkles className="h-6 w-6" />

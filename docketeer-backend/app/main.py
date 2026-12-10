@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -65,7 +66,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
         err = Error(
             code=ErrorCode.VALIDATION_ERROR,
             message="Request validation failed for one or more fields.",
-            details={"errors": exc.errors()},
+            details={"errors": jsonable_encoder(exc.errors())},
         )
         return JSONResponse(status_code=422, content=err.model_dump(mode="json"))
 
@@ -249,6 +250,7 @@ def create_app(
             sparse_encoder=sparse_adapter,
             reranker=reranker_adapter,
             llm_provider=llm_adapter,
+            session_factory=db_sessions,
         )
         application.state.health_service = HealthService(
             settings=cfg,
@@ -287,6 +289,7 @@ def create_app(
         lifespan=lifespan,
         openapi_tags=[
             {"name": "collections", "description": "Document collection management."},
+            {"name": "chats", "description": "Persistent RAG chat sessions and message histories."},
             {"name": "documents", "description": "Asynchronous document ingestion and lifecycle."},
             {"name": "events", "description": "Real-time pipeline SSE event streaming."},
             {"name": "query", "description": "RAG query and citation retrieval."},

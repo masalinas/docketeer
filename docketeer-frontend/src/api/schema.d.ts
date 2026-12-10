@@ -140,6 +140,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List persisted chats for a collection
+         * @description Returns persisted chat threads belonging to the specified `collection_id`
+         *     (defaulting to `"default"`), ordered by `updated_at DESC, chat_id DESC`.
+         */
+        get: operations["listChats"];
+        put?: never;
+        /**
+         * Create a new persisted chat in a collection
+         * @description Creates a new persisted chat session scoped to `collection_id` (defaulting to `"default"`).
+         *     When `title` is omitted or blank, defaults to `"New chat"` and is auto-titled from the first user prompt.
+         */
+        post: operations["createChat"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chats/{chat_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique UUID identifier of the persisted chat session. */
+                chat_id: components["parameters"]["ChatIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Retrieve a persisted chat and its full ordered message thread
+         * @description Returns chat metadata together with all persisted user and assistant turns
+         *     ordered chronologically, including stored `SourceCitation` entries, `model`,
+         *     `usage`, and optional `error` envelopes.
+         */
+        get: operations["getChat"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a persisted chat and all its messages
+         * @description Permanently removes the chat record and cascade-deletes all associated message turns
+         *     from PostgreSQL.
+         */
+        delete: operations["deleteChat"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename an existing persisted chat
+         * @description Updates the title of an existing chat, marks the title as user-customized,
+         *     and refreshes `updated_at`.
+         */
+        patch: operations["renameChat"];
+        trace?: never;
+    };
     "/api/v1/query": {
         parameters: {
             query?: never;
@@ -197,7 +258,7 @@ export interface components {
          * @description Machine-readable error code returned across all 4xx/5xx responses and failed document states.
          * @enum {string}
          */
-        ErrorCode: "VALIDATION_ERROR" | "INVALID_FILE_TYPE" | "FILE_TOO_LARGE" | "TOO_MANY_FILES" | "EMPTY_FILE" | "ENCRYPTED_DOCUMENT" | "INVALID_CURSOR" | "COLLECTION_NOT_FOUND" | "COLLECTION_ALREADY_EXISTS" | "DOCUMENT_NOT_FOUND" | "RATE_LIMITED" | "PARSER_FAILED" | "EMBEDDING_FAILED" | "VECTOR_STORE_UNAVAILABLE" | "MODEL_UNAVAILABLE" | "INTERNAL_ERROR";
+        ErrorCode: "VALIDATION_ERROR" | "INVALID_FILE_TYPE" | "FILE_TOO_LARGE" | "TOO_MANY_FILES" | "EMPTY_FILE" | "ENCRYPTED_DOCUMENT" | "INVALID_CURSOR" | "COLLECTION_NOT_FOUND" | "COLLECTION_ALREADY_EXISTS" | "DOCUMENT_NOT_FOUND" | "CHAT_NOT_FOUND" | "RATE_LIMITED" | "PARSER_FAILED" | "EMBEDDING_FAILED" | "VECTOR_STORE_UNAVAILABLE" | "MODEL_UNAVAILABLE" | "INTERNAL_ERROR";
         /** @description Unified error response envelope used by every 4xx/5xx response, failed document status, and SSE error event. */
         Error: {
             code: components["schemas"]["ErrorCode"];
@@ -267,6 +328,107 @@ export interface components {
         /** @description Response envelope listing all collections (always includes `"default"`). */
         CollectionListResponse: {
             items: components["schemas"]["Collection"][];
+        };
+        /** @description Request payload to create a new persisted chat session within a collection. */
+        ChatCreateRequest: {
+            /**
+             * @description Target collection identifier; defaults to `"default"`.
+             * @default default
+             * @example default
+             */
+            collection_id: string;
+            /**
+             * @description Optional initial chat title; defaults to `"New chat"` when omitted or blank.
+             * @default null
+             * @example Q4 Architecture Review
+             */
+            title: string | null;
+        };
+        /** @description Request payload to rename an existing persisted chat session. */
+        ChatRenameRequest: {
+            /**
+             * @description New trimmed non-empty title for the chat.
+             * @example EU Data Breach Clauses
+             */
+            title: string;
+        };
+        /** @description Summary metadata for a persisted chat session displayed in the sidebar. */
+        ChatSummary: {
+            /**
+             * Format: uuid
+             * @example 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+             */
+            chat_id: string;
+            /** @example default */
+            collection_id: string;
+            /** @example Breach Notification Timeline */
+            title: string;
+            /** @example 4 */
+            message_count: number;
+            /**
+             * Format: date-time
+             * @example 2026-12-10T10:15:00Z
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @example 2026-12-10T10:22:00Z
+             */
+            updated_at: string;
+        };
+        /** @description Ordered list of persisted chats belonging to a collection. */
+        ChatListResponse: {
+            items: components["schemas"]["ChatSummary"][];
+        };
+        /** @description Single persisted user or assistant turn belonging to a chat thread. */
+        ChatMessage: {
+            /**
+             * Format: uuid
+             * @example 66666666-7777-4888-8999-aaaaaaaaaaaa
+             */
+            message_id: string;
+            /**
+             * @example assistant
+             * @enum {string}
+             */
+            role: "user" | "assistant";
+            /** @example Confirmed security breaches must be reported within 48 hours [1]. */
+            content: string;
+            sources: components["schemas"]["SourceCitation"][];
+            /** @example qwen2.5:3b */
+            model: string | null;
+            usage: components["schemas"]["QueryUsage"] | null;
+            error: components["schemas"]["Error"] | null;
+            /**
+             * Format: date-time
+             * @example 2026-12-10T10:15:32Z
+             */
+            created_at: string;
+        };
+        /** @description Persisted chat metadata paired with its complete ordered message history. */
+        ChatDetail: {
+            /**
+             * Format: uuid
+             * @example 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+             */
+            chat_id: string;
+            /** @example default */
+            collection_id: string;
+            /** @example Breach Notification Timeline */
+            title: string;
+            /** @example 2 */
+            message_count: number;
+            /**
+             * Format: date-time
+             * @example 2026-12-10T10:15:00Z
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @example 2026-12-10T10:16:00Z
+             */
+            updated_at: string;
+            messages: components["schemas"]["ChatMessage"][];
         };
         /** @description Per-file acceptance result returned by `POST /api/v1/documents`. */
         DocumentUploadItem: {
@@ -498,6 +660,13 @@ export interface components {
              * @example legal
              */
             collection_id: string;
+            /**
+             * Format: uuid
+             * @description Optional persisted chat UUID within `collection_id` to record this user/assistant turn.
+             * @default null
+             * @example 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+             */
+            chat_id: string | null;
             /** @description Optional subset of document IDs within `collection_id` to restrict retrieval. */
             document_ids?: string[] | null;
             /**
@@ -691,7 +860,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Requested collection or document does not exist. */
+        /** @description Requested collection, document, or chat does not exist. */
         NotFound: {
             headers: {
                 [name: string]: unknown;
@@ -779,6 +948,10 @@ export interface components {
         CollectionIdQuery: string;
         /** @description Unique UUID identifier of the document. */
         DocumentIdPath: string;
+        /** @description Unique UUID identifier of the persisted chat session. */
+        ChatIdPath: string;
+        /** @description Maximum number of chats to return (default 50, max 100). */
+        ChatLimitQuery: number;
         /** @description Filter documents by their current ingestion lifecycle status. */
         DocumentStatusFilter: components["schemas"]["DocumentStatus"];
         /** @description Maximum number of items to return per page (default 20, max 100). */
@@ -1039,6 +1212,146 @@ export interface operations {
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listChats: {
+        parameters: {
+            query?: {
+                /** @description Optional collection identifier used to filter results or events. */
+                collection_id?: components["parameters"]["CollectionIdQuery"];
+                /** @description Maximum number of chats to return (default 50, max 100). */
+                limit?: components["parameters"]["ChatLimitQuery"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of persisted chats for the requested collection. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["UnprocessableEntity"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    createChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Persisted chat created successfully. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSummary"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["UnprocessableEntity"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    getChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique UUID identifier of the persisted chat session. */
+                chat_id: components["parameters"]["ChatIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Full persisted chat thread. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["UnprocessableEntity"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    deleteChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique UUID identifier of the persisted chat session. */
+                chat_id: components["parameters"]["ChatIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Chat and associated messages deleted successfully. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["UnprocessableEntity"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    renameChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique UUID identifier of the persisted chat session. */
+                chat_id: components["parameters"]["ChatIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatRenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Chat renamed successfully. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSummary"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["UnprocessableEntity"];
+            500: components["responses"]["InternalServerError"];
         };
     };
     executeRagQuery: {

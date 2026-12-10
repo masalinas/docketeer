@@ -1,12 +1,22 @@
-import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 
-import type { CollectionCreateRequest, DocumentStatus } from "./api/types";
+import type { ChatMessage, CollectionCreateRequest, DocumentStatus } from "./api/types";
 import { type ChatMessageItem, ChatWorkspace } from "./components/ChatWorkspace";
 import { CreateCollectionModal } from "./components/CreateCollectionModal";
 import { DocumentTable } from "./components/DocumentTable";
 import { DocumentUploadZone } from "./components/DocumentUploadZone";
 import { Header } from "./components/Header";
 import { Sidebar, type WorkspaceTab } from "./components/Sidebar";
+import {
+  chatDetailQueryKey,
+  chatsQueryKey,
+  useChatDetail,
+  useChats,
+  useCreateChat,
+  useDeleteChat,
+  useRenameChat,
+} from "./hooks/useChats";
 import { useCollections, useCreateCollection } from "./hooks/useCollections";
 import {
   useDeleteDocument,
@@ -16,7 +26,20 @@ import {
 import { useHealth } from "./hooks/useHealth";
 import { usePipelineEvents } from "./hooks/usePipelineEvents";
 
+function mapPersistedMessage(msg: ChatMessage): ChatMessageItem {
+  return {
+    id: msg.message_id,
+    role: msg.role,
+    content: msg.content,
+    sources: msg.sources,
+    model: msg.model ?? undefined,
+    usage: msg.usage ?? undefined,
+    error: msg.error ?? undefined,
+  };
+}
+
 export function App() {
+  const queryClient = useQueryClient();
   const [activeCollectionId, setActiveCollectionId] = useState("default");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -26,14 +49,20 @@ export function App() {
   const [selectedDocIdsByCollection, setSelectedDocIdsByCollection] = useState<
     Record<string, string[]>
   >({});
-  const [messagesByCollection, setMessagesByCollection] = useState<
-    Record<string, ChatMessageItem[]>
-  >({});
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [activeMessages, setActiveMessages] = useState<ChatMessageItem[]>([]);
+  const [isChatStreaming, setIsChatStreaming] = useState(false);
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
 
   const collectionsQuery = useCollections();
   const createCollectionMutation = useCreateCollection();
   const healthQuery = useHealth();
+
+  const chatsQuery = useChats(activeCollectionId);
+  const chatDetailQuery = useChatDetail(activeChatId);
+  const createChatMutation = useCreateChat(activeCollectionId);
+  const renameChatMutation = useRenameChat(activeCollectionId);
+  const deleteChatMutation = useDeleteChat(activeCollectionId);
 
   const documentsQuery = useDocumentsInfinite({
     collectionId: activeCollectionId,
@@ -53,6 +82,8 @@ export function App() {
     [collections, activeCollectionId]
   );
 
+  const chats = useMemo(() => chatsQuery.data?.items ?? [], [chatsQuery.data]);
+
   const documents = useMemo(
     () => documentsQuery.data?.pages.flatMap((p) => p.items) ?? [],
     [documentsQuery.data]
@@ -67,13 +98,21 @@ export function App() {
     return documents.filter((d) => selectedSet.has(d.document_id));
   }, [documents, selectedDocumentIds]);
 
-  const activeMessages = useMemo(
-    () => messagesByCollection[activeCollectionId] ?? [],
-    [messagesByCollection, activeCollectionId]
-  );
+  // Hydrate persisted messages when selecting or refetching a chat (never clobbering active stream)
+  useEffect(() => {
+    if (!activeChatId || isChatStreaming) {
+      return;
+    }
+    const detail = chatDetailQuery.data;
+    if (detail && detail.chat_id === activeChatId) {
+      setActiveMessages(detail.messages.map(mapPersistedMessage));
+    }
+  }, [activeChatId, chatDetailQuery.data, isChatStreaming]);
 
   const handleSelectCollection = (collectionId: string) => {
     setActiveCollectionId(collectionId);
+    setActiveChatId(null);
+    setActiveMessages([]);
     setSearchQuery("");
     setStatusFilter("");
   };
@@ -81,7 +120,55 @@ export function App() {
   const handleCreateCollection = async (payload: CollectionCreateRequest) => {
     const created = await createCollectionMutation.mutateAsync(payload);
     setActiveCollectionId(created.collection_id);
+    setActiveChatId(null);
+    setActiveMessages([]);
     return created;
+  };
+
+  const handleSelectChat = (chatId: string) => {
+    setActiveTab("chat");
+    if (chatId === activeChatId) {
+      return;
+    }
+    setActiveChatId(chatId);
+    const cached = queryClient.getQueryData<{ chat_id: string; messages: ChatMessage[] }>(
+      chatDetailQueryKey(chatId)
+    );
+    setActiveMessages(cached ? cached.messages.map(mapPersistedMessage) : []);
+  };
+
+  const handleNewChat = () => {
+    setActiveChatId(null);
+    setActiveMessages([]);
+    setActiveTab("chat");
+  };
+
+  const handleEnsureChat = async (): Promise<string> => {
+    if (activeChatId) {
+      return activeChatId;
+    }
+    const created = await createChatMutation.mutateAsync({});
+    setActiveChatId(created.chat_id);
+    return created.chat_id;
+  };
+
+  const handleTurnComplete = (completedChatId: string | null) => {
+    void queryClient.invalidateQueries({ queryKey: chatsQueryKey(activeCollectionId) });
+    if (completedChatId) {
+      void queryClient.invalidateQueries({ queryKey: chatDetailQueryKey(completedChatId) });
+    }
+  };
+
+  const handleRenameChat = async (chatId: string, title: string) => {
+    await renameChatMutation.mutateAsync({ chatId, title });
+  };
+
+  const handleDeleteChat = async (chatId: string) => {
+    await deleteChatMutation.mutateAsync(chatId);
+    if (chatId === activeChatId) {
+      setActiveChatId(null);
+      setActiveMessages([]);
+    }
   };
 
   const handleToggleSelectDocument = (documentId: string) => {
@@ -122,9 +209,16 @@ export function App() {
         activeCollectionId={activeCollectionId}
         activeTab={activeTab}
         selectedDocumentCount={selectedDocumentIds.length}
+        chats={chats}
+        isLoadingChats={chatsQuery.isLoading}
+        activeChatId={activeChatId}
         onSelectCollection={handleSelectCollection}
         onSelectTab={setActiveTab}
         onOpenCreateCollection={() => setCreateModalOpen(true)}
+        onSelectChat={handleSelectChat}
+        onNewChat={handleNewChat}
+        onRenameChat={handleRenameChat}
+        onDeleteChat={handleDeleteChat}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -168,14 +262,15 @@ export function App() {
           ) : (
             <ChatWorkspace
               collectionId={activeCollectionId}
+              chatId={activeChatId}
               messages={activeMessages}
+              isLoadingThread={Boolean(activeChatId) && chatDetailQuery.isLoading}
               selectedDocuments={selectedDocuments}
-              onMessagesChange={(updater) =>
-                setMessagesByCollection((prev) => ({
-                  ...prev,
-                  [activeCollectionId]: updater(prev[activeCollectionId] ?? []),
-                }))
-              }
+              onEnsureChat={handleEnsureChat}
+              onMessagesChange={setActiveMessages}
+              onStreamingChange={setIsChatStreaming}
+              onTurnComplete={handleTurnComplete}
+              onNewChat={handleNewChat}
               onRemoveScopedDocument={handleToggleSelectDocument}
               onClearScope={() =>
                 setSelectedDocIdsByCollection((prev) => ({

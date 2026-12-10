@@ -6,7 +6,8 @@ import base64
 import json
 import re
 from datetime import UTC, datetime
-from uuid import UUID
+from typing import Literal, cast
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +24,14 @@ from app.core.exceptions import (
     InvalidCursorError,
     ValidationDomainError,
 )
-from app.db.models import CollectionORM, DocumentORM, utc_now
+from app.db.models import ChatMessageORM, ChatORM, CollectionORM, DocumentORM, utc_now
+from app.models.chats import (
+    DEFAULT_CHAT_TITLE,
+    MAX_CHAT_TITLE_LENGTH,
+    ChatDetail,
+    ChatMessage,
+    ChatSummary,
+)
 from app.models.collections import Collection
 from app.models.common import DocumentStatus, Error
 from app.models.documents import (
@@ -31,6 +39,7 @@ from app.models.documents import (
     DocumentListItem,
     DocumentStatusResponse,
 )
+from app.models.query import QueryUsage, SourceCitation
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -358,3 +367,216 @@ class DocumentRepository:
     async def delete(self, document: DocumentORM) -> None:
         await self.session.delete(document)
         await self.session.commit()
+
+
+def derive_chat_title(prompt: str, *, max_length: int = 80) -> str:
+    """Derive a clean, bounded chat title from the first user prompt."""
+    normalized = " ".join(prompt.split()).strip()
+    if not normalized:
+        return DEFAULT_CHAT_TITLE
+    effective_max = min(max_length, MAX_CHAT_TITLE_LENGTH)
+    if len(normalized) <= effective_max:
+        return normalized
+    truncated = normalized[: max(1, effective_max - 1)].rstrip()
+    if " " in truncated:
+        word_safe = truncated.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if len(word_safe) >= max(10, effective_max // 2):
+            truncated = word_safe
+    return f"{truncated}…"
+
+
+def chat_message_to_model(row: ChatMessageORM) -> ChatMessage:
+    sources = (
+        [SourceCitation.model_validate(item) for item in row.sources_json]
+        if row.sources_json
+        else []
+    )
+    usage = QueryUsage.model_validate(row.usage_json) if row.usage_json else None
+    error = Error.model_validate(row.error_json) if row.error_json else None
+    role = cast(Literal["user", "assistant"], row.role)
+    return ChatMessage(
+        message_id=row.id,
+        role=role,
+        content=row.content,
+        sources=sources,
+        model=row.model,
+        usage=usage,
+        error=error,
+        created_at=_ensure_utc(row.created_at),
+    )
+
+
+def chat_to_summary(row: ChatORM, *, message_count: int) -> ChatSummary:
+    return ChatSummary(
+        chat_id=row.id,
+        collection_id=row.collection_id,
+        title=row.title,
+        message_count=message_count,
+        created_at=_ensure_utc(row.created_at),
+        updated_at=_ensure_utc(row.updated_at),
+    )
+
+
+class ChatRepository:
+    """Data access layer for persistent RAG chats and message turns."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def get_by_id(self, chat_id: UUID) -> ChatORM | None:
+        return await self.session.get(ChatORM, chat_id)
+
+    async def count_messages(self, chat_id: UUID) -> int:
+        stmt = select(func.count(ChatMessageORM.id)).where(ChatMessageORM.chat_id == chat_id)
+        result = await self.session.execute(stmt)
+        return int(result.scalar_one() or 0)
+
+    async def create(
+        self,
+        *,
+        collection_id: str,
+        title: str | None = None,
+    ) -> ChatSummary:
+        now = utc_now()
+        trimmed = title.strip() if title else ""
+        is_custom = bool(trimmed)
+        resolved_title = trimmed if is_custom else DEFAULT_CHAT_TITLE
+        row = ChatORM(
+            id=uuid4(),
+            collection_id=collection_id,
+            title=resolved_title,
+            is_title_custom=is_custom,
+            created_at=now,
+            updated_at=now,
+        )
+        self.session.add(row)
+        await self.session.commit()
+        await self.session.refresh(row)
+        return chat_to_summary(row, message_count=0)
+
+    async def list_by_collection(
+        self,
+        *,
+        collection_id: str,
+        limit: int = 50,
+    ) -> list[ChatSummary]:
+        stmt = (
+            select(
+                ChatORM,
+                func.count(ChatMessageORM.id).label("msg_count"),
+            )
+            .outerjoin(ChatMessageORM, ChatMessageORM.chat_id == ChatORM.id)
+            .where(ChatORM.collection_id == collection_id)
+            .group_by(ChatORM.id)
+            .order_by(desc(ChatORM.updated_at), desc(ChatORM.id))
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [chat_to_summary(chat, message_count=int(msg_count)) for chat, msg_count in rows]
+
+    async def get_detail(self, chat_id: UUID) -> ChatDetail | None:
+        chat = await self.session.get(ChatORM, chat_id)
+        if chat is None:
+            return None
+        stmt = (
+            select(ChatMessageORM)
+            .where(ChatMessageORM.chat_id == chat_id)
+            .order_by(ChatMessageORM.created_at.asc(), ChatMessageORM.sequence.asc())
+        )
+        msg_rows = list((await self.session.execute(stmt)).scalars().all())
+        messages = [chat_message_to_model(m) for m in msg_rows]
+        return ChatDetail(
+            chat_id=chat.id,
+            collection_id=chat.collection_id,
+            title=chat.title,
+            message_count=len(messages),
+            created_at=_ensure_utc(chat.created_at),
+            updated_at=_ensure_utc(chat.updated_at),
+            messages=messages,
+        )
+
+    async def rename(self, chat_id: UUID, *, title: str) -> ChatSummary | None:
+        chat = await self.session.get(ChatORM, chat_id)
+        if chat is None:
+            return None
+        chat.title = title.strip()
+        chat.is_title_custom = True
+        chat.updated_at = utc_now()
+        await self.session.commit()
+        await self.session.refresh(chat)
+        msg_count = await self.count_messages(chat.id)
+        return chat_to_summary(chat, message_count=msg_count)
+
+    async def delete(self, chat_id: UUID) -> bool:
+        chat = await self.session.get(ChatORM, chat_id)
+        if chat is None:
+            return False
+        await self.session.delete(chat)
+        await self.session.commit()
+        return True
+
+    async def get_recent_history(
+        self,
+        chat_id: UUID,
+        *,
+        max_turns: int = 20,
+    ) -> list[tuple[Literal["user", "assistant"], str]]:
+        """Return up to the latest max_turns non-empty messages in chronological order."""
+        stmt = (
+            select(ChatMessageORM)
+            .where(ChatMessageORM.chat_id == chat_id)
+            .order_by(desc(ChatMessageORM.sequence))
+            .limit(max_turns)
+        )
+        rows = list((await self.session.execute(stmt)).scalars().all())
+        rows.reverse()
+        history: list[tuple[Literal["user", "assistant"], str]] = []
+        for row in rows:
+            if row.content.strip():
+                role = cast(Literal["user", "assistant"], row.role)
+                history.append((role, row.content))
+        return history
+
+    async def append_message(
+        self,
+        chat_id: UUID,
+        *,
+        role: Literal["user", "assistant"],
+        content: str,
+        sources: list[SourceCitation] | None = None,
+        model: str | None = None,
+        usage: QueryUsage | None = None,
+        error: Error | None = None,
+        auto_title_from_content: bool = False,
+    ) -> ChatMessage | None:
+        chat = await self.session.get(ChatORM, chat_id)
+        if chat is None:
+            return None
+
+        max_seq_stmt = select(func.max(ChatMessageORM.sequence)).where(
+            ChatMessageORM.chat_id == chat_id
+        )
+        current_max = (await self.session.execute(max_seq_stmt)).scalar_one()
+        next_seq = int(current_max or 0) + 1
+        now = utc_now()
+
+        msg_row = ChatMessageORM(
+            id=uuid4(),
+            chat_id=chat_id,
+            sequence=next_seq,
+            role=role,
+            content=content,
+            sources_json=[s.model_dump(mode="json") for s in sources] if sources else [],
+            model=model,
+            usage_json=usage.model_dump(mode="json") if usage is not None else None,
+            error_json=error.model_dump(mode="json") if error is not None else None,
+            created_at=now,
+        )
+        self.session.add(msg_row)
+        chat.updated_at = now
+        if auto_title_from_content and role == "user" and not chat.is_title_custom and next_seq == 1:
+            chat.title = derive_chat_title(content)
+
+        await self.session.commit()
+        await self.session.refresh(msg_row)
+        return chat_message_to_model(msg_row)

@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.exceptions import CollectionAlreadyExistsError, InvalidCursorError
 from app.db.models import Base
 from app.db.repositories import (
+    ChatRepository,
     CollectionRepository,
     DocumentRepository,
     decode_cursor,
@@ -217,5 +218,112 @@ async def test_document_status_updates_and_mark_failed() -> None:
                 "message": "Corrupt PDF",
                 "details": None,
             }
+    finally:
+        await engine.dispose()
+
+
+async def test_chat_repository_crud_ordering_autotitle_and_cascade_delete() -> None:
+    from sqlalchemy import select
+
+    from app.db.models import ChatMessageORM
+    from app.models.query import QueryUsage, SourceCitation
+
+    engine, factory = await _make_session_factory()
+    try:
+        async with factory() as session:
+            col_repo = CollectionRepository(session)
+            await col_repo.ensure_default()
+            await col_repo.create(name="Legal", collection_id="legal")
+
+            chat_repo = ChatRepository(session)
+            chat_a = await chat_repo.create(collection_id="default")
+            assert chat_a.title == "New chat"
+            assert chat_a.message_count == 0
+
+            await asyncio.sleep(0.01)
+            chat_b = await chat_repo.create(collection_id="default", title="Custom Title")
+            assert chat_b.title == "Custom Title"
+
+            chat_legal = await chat_repo.create(collection_id="legal", title="Legal Thread")
+            assert chat_legal.collection_id == "legal"
+
+            # Initial order: most recently updated first
+            default_chats = await chat_repo.list_by_collection(collection_id="default")
+            assert [c.chat_id for c in default_chats] == [chat_b.chat_id, chat_a.chat_id]
+
+            # Appending first user message auto-titles chat_a and moves it to top
+            await asyncio.sleep(0.01)
+            msg1 = await chat_repo.append_message(
+                chat_a.chat_id,
+                role="user",
+                content="Summarize section 2.2 on windowing and feature extraction",
+                auto_title_from_content=True,
+            )
+            assert msg1 is not None and msg1.role == "user"
+
+            citation = SourceCitation(
+                document_id=uuid4(),
+                filename="paper.pdf",
+                page_number=3,
+                section="2.2 Preprocessing",
+                excerpt="Signals are windowed with 50% overlap.",
+                score=0.92,
+                chunk_index=5,
+            )
+            msg2 = await chat_repo.append_message(
+                chat_a.chat_id,
+                role="assistant",
+                content="Windowing uses 50% overlap [1].",
+                sources=[citation],
+                model="qwen2.5:3b",
+                usage=QueryUsage(
+                    prompt_tokens=120,
+                    completion_tokens=15,
+                    total_tokens=135,
+                    latency_ms=410,
+                ),
+            )
+            assert msg2 is not None and len(msg2.sources) == 1
+
+            # Appending to chat_b must NOT overwrite its custom title
+            await chat_repo.append_message(
+                chat_b.chat_id,
+                role="user",
+                content="Should not overwrite custom title",
+                auto_title_from_content=True,
+            )
+            detail_b = await chat_repo.get_detail(chat_b.chat_id)
+            assert detail_b is not None and detail_b.title == "Custom Title"
+
+            # Verify detail retrieval for chat_a preserves order, citations, and usage
+            detail_a = await chat_repo.get_detail(chat_a.chat_id)
+            assert detail_a is not None
+            assert detail_a.title == "Summarize section 2.2 on windowing and feature extraction"
+            assert detail_a.message_count == 2
+            assert [m.role for m in detail_a.messages] == ["user", "assistant"]
+            assert detail_a.messages[1].sources[0].filename == "paper.pdf"
+            assert detail_a.messages[1].usage is not None
+            assert detail_a.messages[1].usage.latency_ms == 410
+
+            # Rename updates title and marks custom
+            renamed = await chat_repo.rename(chat_a.chat_id, title="  Windowing Notes  ")
+            assert renamed is not None
+            assert renamed.title == "Windowing Notes"
+            assert renamed.message_count == 2
+
+            # Delete cascades to chat_messages
+            deleted = await chat_repo.delete(chat_a.chat_id)
+            assert deleted is True
+            assert await chat_repo.get_detail(chat_a.chat_id) is None
+            remaining_msgs = list(
+                (
+                    await session.execute(
+                        select(ChatMessageORM).where(ChatMessageORM.chat_id == chat_a.chat_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert remaining_msgs == []
     finally:
         await engine.dispose()

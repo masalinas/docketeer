@@ -22,7 +22,7 @@ export interface StreamRagQueryCallbacks {
  * Pre-stream HTTP errors (404, 422, 429, 503) throw a typed ApiError.
  */
 export async function streamRagQuery(
-  request: Omit<QueryRequest, "stream">,
+  request: Omit<QueryRequest, "stream" | "chat_id"> & { chat_id?: string | null },
   callbacks: StreamRagQueryCallbacks
 ): Promise<void> {
   const response = await fetch("/api/v1/query", {

@@ -23,6 +23,7 @@ class QueryRequest(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=4000)
     collection_id: str = Field(default=DEFAULT_COLLECTION_ID, pattern=COLLECTION_ID_PATTERN)
+    chat_id: UUID | None = Field(default=None)
     document_ids: list[UUID] | None = Field(default=None, max_length=100)
     top_k: int = Field(default=6, ge=1, le=20)
     stream: bool = Field(default=True)

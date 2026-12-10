@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, getHealth, listDocuments, uploadDocuments } from "./client";
+import {
+  ApiError,
+  createChat,
+  deleteChat,
+  getChat,
+  getHealth,
+  listChats,
+  listDocuments,
+  renameChat,
+  uploadDocuments,
+} from "./client";
 import { subscribePipelineEvents } from "./events";
 import { streamRagQuery } from "./queryStream";
 import { iterateSseFrames } from "./sse";
@@ -123,6 +133,62 @@ describe("REST API client", () => {
     const fd = init?.body as FormData;
     expect(fd.get("collection_id")).toBe("legal");
     expect(fd.getAll("files")).toHaveLength(1);
+  });
+
+  it("supports persistent chat CRUD calls (list, create, get, rename, delete)", async () => {
+    const sampleSummary = {
+      chat_id: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      collection_id: "default",
+      title: "Architecture Chat",
+      message_count: 0,
+      created_at: "2026-12-10T10:00:00Z",
+      updated_at: "2026-12-10T10:00:00Z",
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [sampleSummary] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sampleSummary), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...sampleSummary, messages: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...sampleSummary, title: "Renamed Chat" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const listed = await listChats("default");
+    expect(listed.items).toHaveLength(1);
+
+    const created = await createChat({ collection_id: "default", title: "Architecture Chat" });
+    expect(created.chat_id).toBe(sampleSummary.chat_id);
+
+    const detail = await getChat(sampleSummary.chat_id);
+    expect(detail.messages).toEqual([]);
+
+    const renamed = await renameChat(sampleSummary.chat_id, { title: "Renamed Chat" });
+    expect(renamed.title).toBe("Renamed Chat");
+
+    await deleteChat(sampleSummary.chat_id);
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+    expect(fetchSpy.mock.calls[3]?.[1]?.method).toBe("PATCH");
+    expect(fetchSpy.mock.calls[4]?.[1]?.method).toBe("DELETE");
   });
 });
 

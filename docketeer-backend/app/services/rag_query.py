@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import (
+    ChatNotFoundError,
     CollectionNotFoundError,
     DocketeerError,
     EmbeddingFailedError,
@@ -21,7 +22,7 @@ from app.core.exceptions import (
     VectorStoreUnavailableError,
 )
 from app.core.logging import logger
-from app.db.repositories import CollectionRepository
+from app.db.repositories import ChatRepository, CollectionRepository
 from app.models.common import Error, ErrorCode
 from app.models.query import (
     QueryDoneEvent,
@@ -106,6 +107,7 @@ class PreparedRagQuery:
     sources: list[SourceCitation]
     messages: list[ChatMessage]
     llm_provider: LLMProvider
+    chat_id: UUID | None = None
 
 
 class RagQueryService:
@@ -120,6 +122,7 @@ class RagQueryService:
         sparse_encoder: SparseEncoder,
         reranker: RerankerProvider,
         llm_provider: LLMProvider | None,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         self.settings = settings
         self.vector_store = vector_store
@@ -127,13 +130,51 @@ class RagQueryService:
         self.sparse_encoder = sparse_encoder
         self.reranker = reranker
         self.llm_provider = llm_provider
+        self.session_factory = session_factory
+
+    async def _persist_assistant_message(
+        self,
+        *,
+        chat_id: UUID | None,
+        content: str,
+        sources: list[SourceCitation],
+        model: str | None,
+        usage: QueryUsage | None = None,
+        error: Error | None = None,
+        session: AsyncSession | None = None,
+    ) -> None:
+        if chat_id is None:
+            return
+        if session is not None:
+            await ChatRepository(session).append_message(
+                chat_id,
+                role="assistant",
+                content=content,
+                sources=sources,
+                model=model,
+                usage=usage,
+                error=error,
+            )
+            return
+        if self.session_factory is None:
+            return
+        async with self.session_factory() as db_session:
+            await ChatRepository(db_session).append_message(
+                chat_id,
+                role="assistant",
+                content=content,
+                sources=sources,
+                model=model,
+                usage=usage,
+                error=error,
+            )
 
     async def prepare_query(
         self,
         session: AsyncSession,
         payload: QueryRequest,
     ) -> PreparedRagQuery:
-        """Validate collection & dependencies, run hybrid retrieval + reranking before streaming."""
+        """Validate collection/chat & dependencies, run hybrid retrieval + reranking before streaming."""
         started_at = time.perf_counter()
         query_id = uuid4()
 
@@ -142,6 +183,18 @@ class RagQueryService:
                 f"Collection '{payload.collection_id}' does not exist.",
                 details={"collection_id": payload.collection_id},
             )
+
+        chat_repo = ChatRepository(session)
+        if payload.chat_id is not None:
+            chat_row = await chat_repo.get_by_id(payload.chat_id)
+            if chat_row is None or chat_row.collection_id != payload.collection_id:
+                raise ChatNotFoundError(
+                    f"Chat '{payload.chat_id}' was not found in collection '{payload.collection_id}'.",
+                    details={
+                        "chat_id": str(payload.chat_id),
+                        "collection_id": payload.collection_id,
+                    },
+                )
 
         if self.llm_provider is None:
             raise ModelUnavailableError(
@@ -205,9 +258,23 @@ class RagQueryService:
             _chunk_to_citation(chunk, max_excerpt_chars=self.settings.rag_excerpt_max_chars)
             for chunk in final_chunks
         ]
-        history_pairs: list[tuple[Literal["user", "assistant"], str]] = [
-            (turn.role, turn.content) for turn in payload.history
-        ]
+        if payload.history:
+            history_pairs: list[tuple[Literal["user", "assistant"], str]] = [
+                (turn.role, turn.content) for turn in payload.history
+            ]
+        elif payload.chat_id is not None:
+            history_pairs = await chat_repo.get_recent_history(payload.chat_id, max_turns=20)
+        else:
+            history_pairs = []
+
+        if payload.chat_id is not None:
+            await chat_repo.append_message(
+                payload.chat_id,
+                role="user",
+                content=payload.query,
+                auto_title_from_content=True,
+            )
+
         messages = (
             build_rag_messages(query=payload.query, chunks=final_chunks, history=history_pairs)
             if final_chunks
@@ -219,6 +286,7 @@ class RagQueryService:
             sources=sources,
             messages=messages,
             llm_provider=self.llm_provider,
+            chat_id=payload.chat_id,
         )
 
     async def execute_sync(
@@ -230,12 +298,21 @@ class RagQueryService:
         prepared = await self.prepare_query(session, payload)
         if not prepared.sources:
             latency_ms = int((time.perf_counter() - prepared.started_at) * 1000)
+            usage = QueryUsage(latency_ms=latency_ms)
+            await self._persist_assistant_message(
+                chat_id=prepared.chat_id,
+                content=NO_RESULTS_ANSWER,
+                sources=[],
+                model=prepared.llm_provider.model_name,
+                usage=usage,
+                session=session,
+            )
             return QueryResponse(
                 query_id=prepared.query_id,
                 answer=NO_RESULTS_ANSWER,
                 sources=[],
                 model=prepared.llm_provider.model_name,
-                usage=QueryUsage(latency_ms=latency_ms),
+                usage=usage,
             )
 
         result = await prepared.llm_provider.generate(
@@ -244,17 +321,26 @@ class RagQueryService:
             max_tokens=self.settings.llm_max_tokens,
         )
         latency_ms = int((time.perf_counter() - prepared.started_at) * 1000)
+        usage = QueryUsage(
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            total_tokens=result.total_tokens,
+            latency_ms=latency_ms,
+        )
+        await self._persist_assistant_message(
+            chat_id=prepared.chat_id,
+            content=result.text,
+            sources=prepared.sources,
+            model=result.model,
+            usage=usage,
+            session=session,
+        )
         return QueryResponse(
             query_id=prepared.query_id,
             answer=result.text,
             sources=prepared.sources,
             model=result.model,
-            usage=QueryUsage(
-                prompt_tokens=result.prompt_tokens,
-                completion_tokens=result.completion_tokens,
-                total_tokens=result.total_tokens,
-                latency_ms=latency_ms,
-            ),
+            usage=usage,
         )
 
     async def stream_events(
@@ -276,22 +362,32 @@ class RagQueryService:
                 "data": QueryTokenEvent(delta=NO_RESULTS_ANSWER, index=0).model_dump_json(),
             }
             latency_ms = int((time.perf_counter() - prepared.started_at) * 1000)
+            usage = QueryUsage(latency_ms=latency_ms)
+            await self._persist_assistant_message(
+                chat_id=prepared.chat_id,
+                content=NO_RESULTS_ANSWER,
+                sources=[],
+                model=prepared.llm_provider.model_name,
+                usage=usage,
+            )
             yield {
                 "event": "done",
                 "data": QueryDoneEvent(
                     query_id=prepared.query_id,
                     finish_reason="stop",
                     model=prepared.llm_provider.model_name,
-                    usage=QueryUsage(latency_ms=latency_ms),
+                    usage=usage,
                 ).model_dump_json(),
             }
             return
 
         token_index = 0
+        deltas: list[str] = []
         finish_reason: Literal["stop", "length"] = "stop"
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
         total_tokens: int | None = None
+        persisted = False
 
         try:
             async for chunk in prepared.llm_provider.stream(
@@ -300,6 +396,7 @@ class RagQueryService:
                 max_tokens=self.settings.llm_max_tokens,
             ):
                 if chunk.delta:
+                    deltas.append(chunk.delta)
                     yield {
                         "event": "token",
                         "data": QueryTokenEvent(
@@ -316,6 +413,32 @@ class RagQueryService:
                     completion_tokens = chunk.completion_tokens
                 if chunk.total_tokens is not None:
                     total_tokens = chunk.total_tokens
+
+            latency_ms = int((time.perf_counter() - prepared.started_at) * 1000)
+            usage = QueryUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                latency_ms=latency_ms,
+            )
+            await self._persist_assistant_message(
+                chat_id=prepared.chat_id,
+                content="".join(deltas),
+                sources=prepared.sources,
+                model=prepared.llm_provider.model_name,
+                usage=usage,
+            )
+            persisted = True
+            yield {
+                "event": "done",
+                "data": QueryDoneEvent(
+                    query_id=prepared.query_id,
+                    finish_reason=finish_reason,
+                    model=prepared.llm_provider.model_name,
+                    usage=usage,
+                ).model_dump_json(),
+            }
+            return
         except DocketeerError as exc:
             logger.warning(
                 "rag_stream_domain_error",
@@ -323,9 +446,18 @@ class RagQueryService:
                 code=exc.code.value,
                 error=exc.message,
             )
+            err_model = exc.to_error_model()
+            await self._persist_assistant_message(
+                chat_id=prepared.chat_id,
+                content="".join(deltas),
+                sources=prepared.sources,
+                model=prepared.llm_provider.model_name,
+                error=err_model,
+            )
+            persisted = True
             yield {
                 "event": "error",
-                "data": QueryErrorEvent(error=exc.to_error_model()).model_dump_json(),
+                "data": QueryErrorEvent(error=err_model).model_dump_json(),
             }
             return
         except Exception as exc:
@@ -334,24 +466,33 @@ class RagQueryService:
                 code=ErrorCode.MODEL_UNAVAILABLE,
                 message=f"LLM stream failed: {exc}",
             )
+            await self._persist_assistant_message(
+                chat_id=prepared.chat_id,
+                content="".join(deltas),
+                sources=prepared.sources,
+                model=prepared.llm_provider.model_name,
+                error=err,
+            )
+            persisted = True
             yield {
                 "event": "error",
                 "data": QueryErrorEvent(error=err).model_dump_json(),
             }
             return
-
-        latency_ms = int((time.perf_counter() - prepared.started_at) * 1000)
-        yield {
-            "event": "done",
-            "data": QueryDoneEvent(
-                query_id=prepared.query_id,
-                finish_reason=finish_reason,
-                model=prepared.llm_provider.model_name,
-                usage=QueryUsage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    latency_ms=latency_ms,
-                ),
-            ).model_dump_json(),
-        }
+        finally:
+            if not persisted and prepared.chat_id is not None and deltas:
+                try:
+                    await asyncio.shield(
+                        self._persist_assistant_message(
+                            chat_id=prepared.chat_id,
+                            content="".join(deltas),
+                            sources=prepared.sources,
+                            model=prepared.llm_provider.model_name,
+                        )
+                    )
+                    persisted = True
+                except Exception:
+                    logger.warning(
+                        "rag_stream_abort_persist_failed",
+                        query_id=str(prepared.query_id),
+                    )

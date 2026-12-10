@@ -10,6 +10,13 @@ export type Collection = Schemas["Collection"];
 export type CollectionCreateRequest = Schemas["CollectionCreateRequest"];
 export type CollectionListResponse = Schemas["CollectionListResponse"];
 
+export type ChatCreateRequest = Schemas["ChatCreateRequest"];
+export type ChatRenameRequest = Schemas["ChatRenameRequest"];
+export type ChatSummary = Schemas["ChatSummary"];
+export type ChatListResponse = Schemas["ChatListResponse"];
+export type ChatMessage = Schemas["ChatMessage"];
+export type ChatDetail = Schemas["ChatDetail"];
+
 export type DocumentUploadItem = Schemas["DocumentUploadItem"];
 export type DocumentUploadResponse = Schemas["DocumentUploadResponse"];
 export type DocumentListItem = Schemas["DocumentListItem"];
@@ -42,6 +49,7 @@ export type HealthResponse = Schemas["HealthResponse"];
 export const MAX_FILES_PER_REQUEST = 10;
 export const MAX_FILE_SIZE_BYTES = 52_428_800; // 50 MiB
 export const MAX_HISTORY_TURNS = 20;
+export const MAX_CHAT_TITLE_LENGTH = 200;
 export const SUPPORTED_EXTENSIONS = [
   "pdf",
   "docx",

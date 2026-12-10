@@ -1,5 +1,10 @@
 import type {
   ApiErrorEnvelope,
+  ChatCreateRequest,
+  ChatDetail,
+  ChatListResponse,
+  ChatRenameRequest,
+  ChatSummary,
   Collection,
   CollectionCreateRequest,
   CollectionListResponse,
@@ -70,6 +75,44 @@ export async function createCollection(payload: CollectionCreateRequest): Promis
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+export async function listChats(collectionId: string, limit?: number): Promise<ChatListResponse> {
+  const search = new URLSearchParams();
+  search.set("collection_id", collectionId);
+  if (limit !== undefined) {
+    search.set("limit", String(limit));
+  }
+  return fetchJson<ChatListResponse>(`${API_BASE}/chats?${search.toString()}`);
+}
+
+export async function createChat(payload: ChatCreateRequest): Promise<ChatSummary> {
+  return fetchJson<ChatSummary>(`${API_BASE}/chats`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getChat(chatId: string): Promise<ChatDetail> {
+  return fetchJson<ChatDetail>(`${API_BASE}/chats/${encodeURIComponent(chatId)}`);
+}
+
+export async function renameChat(chatId: string, payload: ChatRenameRequest): Promise<ChatSummary> {
+  return fetchJson<ChatSummary>(`${API_BASE}/chats/${encodeURIComponent(chatId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteChat(chatId: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    throw await parseApiError(response);
+  }
 }
 
 export interface ListDocumentsParams {

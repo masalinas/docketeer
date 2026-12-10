@@ -66,10 +66,16 @@ x-limits:
     id_pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
     max_name_length: 100
     max_description_length: 500
+  chats:
+    max_title_length: 200
+    default_limit: 50
+    max_limit: 100
 
 tags:
   - name: collections
     description: Lightweight logical document collections (no authentication required in v1).
+  - name: chats
+    description: Persistent multi-thread RAG chat sessions and message histories scoped by collection.
   - name: documents
     description: Asynchronous multi-format document ingestion, status tracking, listing, and cross-store deletion.
   - name: events
@@ -532,6 +538,229 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/chats:
+    get:
+      operationId: listChats
+      summary: List persisted chats for a collection
+      description: |
+        Returns persisted chat threads belonging to the specified `collection_id`
+        (defaulting to `"default"`), ordered by `updated_at DESC, chat_id DESC`.
+      tags:
+        - chats
+      x-limits:
+        default_limit: 50
+        max_limit: 100
+      parameters:
+        - $ref: "#/components/parameters/CollectionIdQuery"
+        - $ref: "#/components/parameters/ChatLimitQuery"
+      responses:
+        "200":
+          description: List of persisted chats for the requested collection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatListResponse"
+              examples:
+                defaultChats:
+                  summary: Persisted chats under default collection
+                  value:
+                    items:
+                      - chat_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+                        collection_id: default
+                        title: Preprocessing and Feature Extraction Summary
+                        message_count: 4
+                        created_at: "2026-12-10T10:15:00Z"
+                        updated_at: "2026-12-10T10:22:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      operationId: createChat
+      summary: Create a new persisted chat in a collection
+      description: |
+        Creates a new persisted chat session scoped to `collection_id` (defaulting to `"default"`).
+        When `title` is omitted or blank, defaults to `"New chat"` and is auto-titled from the first user prompt.
+      tags:
+        - chats
+      x-limits:
+        max_title_length: 200
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCreateRequest"
+            examples:
+              createDefaultChat:
+                summary: Create a new chat in default collection
+                value:
+                  collection_id: default
+                  title: Q4 Architecture Review
+      responses:
+        "201":
+          description: Persisted chat created successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatSummary"
+              examples:
+                createdChat:
+                  summary: Newly created chat
+                  value:
+                    chat_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+                    collection_id: default
+                    title: Q4 Architecture Review
+                    message_count: 0
+                    created_at: "2026-12-10T10:15:00Z"
+                    updated_at: "2026-12-10T10:15:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/chats/{chat_id}:
+    parameters:
+      - $ref: "#/components/parameters/ChatIdPath"
+    get:
+      operationId: getChat
+      summary: Retrieve a persisted chat and its full ordered message thread
+      description: |
+        Returns chat metadata together with all persisted user and assistant turns
+        ordered chronologically, including stored `SourceCitation` entries, `model`,
+        `usage`, and optional `error` envelopes.
+      tags:
+        - chats
+      responses:
+        "200":
+          description: Full persisted chat thread.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatDetail"
+              examples:
+                chatWithMessages:
+                  summary: Persisted chat with one user/assistant turn
+                  value:
+                    chat_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+                    collection_id: default
+                    title: Breach Notification Timeline
+                    message_count: 2
+                    created_at: "2026-12-10T10:15:00Z"
+                    updated_at: "2026-12-10T10:16:00Z"
+                    messages:
+                      - message_id: 11111111-2222-4333-8444-555555555555
+                        role: user
+                        content: What is the breach notification timeline?
+                        sources: []
+                        model: null
+                        usage: null
+                        error: null
+                        created_at: "2026-12-10T10:15:30Z"
+                      - message_id: 66666666-7777-4888-8999-aaaaaaaaaaaa
+                        role: assistant
+                        content: "Confirmed security breaches must be reported within 48 hours [1]."
+                        sources:
+                          - document_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                            filename: msa-2026-signed.pdf
+                            page_number: 14
+                            section: Section 9 > 9.3 Security Breach Notification
+                            excerpt: "Provider shall notify Customer without undue delay and in no event later than 48 hours after confirming a Personal Data Breach."
+                            score: 0.942
+                            chunk_index: 53
+                        model: qwen2.5:3b
+                        usage:
+                          prompt_tokens: 1840
+                          completion_tokens: 42
+                          total_tokens: 1882
+                          latency_ms: 1420
+                        error: null
+                        created_at: "2026-12-10T10:15:32Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    patch:
+      operationId: renameChat
+      summary: Rename an existing persisted chat
+      description: |
+        Updates the title of an existing chat, marks the title as user-customized,
+        and refreshes `updated_at`.
+      tags:
+        - chats
+      x-limits:
+        max_title_length: 200
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatRenameRequest"
+            examples:
+              renameChatTitle:
+                summary: Rename chat title
+                value:
+                  title: EU Data Breach Clauses
+      responses:
+        "200":
+          description: Chat renamed successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatSummary"
+              examples:
+                renamedChat:
+                  summary: Renamed chat summary
+                  value:
+                    chat_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+                    collection_id: default
+                    title: EU Data Breach Clauses
+                    message_count: 2
+                    created_at: "2026-12-10T10:15:00Z"
+                    updated_at: "2026-12-10T10:25:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    delete:
+      operationId: deleteChat
+      summary: Delete a persisted chat and all its messages
+      description: |
+        Permanently removes the chat record and cascade-deletes all associated message turns
+        from PostgreSQL.
+      tags:
+        - chats
+      responses:
+        "204":
+          description: Chat and associated messages deleted successfully.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   /api/v1/query:
     post:
       operationId: executeRagQuery
@@ -793,6 +1022,26 @@ components:
         type: string
         format: uuid
         example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+    ChatIdPath:
+      name: chat_id
+      in: path
+      required: true
+      description: Unique UUID identifier of the persisted chat session.
+      schema:
+        type: string
+        format: uuid
+        example: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+    ChatLimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of chats to return (default 50, max 100).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+        example: 50
     DocumentStatusFilter:
       name: status
       in: query
@@ -874,7 +1123,7 @@ components:
                 details:
                   filename: notes.pdf
     NotFound:
-      description: Requested collection or document does not exist.
+      description: Requested collection, document, or chat does not exist.
       content:
         application/json:
           schema:
@@ -894,6 +1143,13 @@ components:
                 message: Collection 'unknown-workspace' does not exist.
                 details:
                   collection_id: unknown-workspace
+            chatNotFound:
+              summary: Chat not found
+              value:
+                code: CHAT_NOT_FOUND
+                message: Chat '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d' was not found.
+                details:
+                  chat_id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
     Conflict:
       description: Resource conflict such as creating a collection with an existing identifier.
       content:
@@ -1074,6 +1330,7 @@ components:
         - COLLECTION_NOT_FOUND
         - COLLECTION_ALREADY_EXISTS
         - DOCUMENT_NOT_FOUND
+        - CHAT_NOT_FOUND
         - RATE_LIMITED
         - PARSER_FAILED
         - EMBEDDING_FAILED
@@ -1191,6 +1448,176 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Collection"
+
+    ChatCreateRequest:
+      type: object
+      description: Request payload to create a new persisted chat session within a collection.
+      properties:
+        collection_id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          default: default
+          description: Target collection identifier; defaults to `"default"`.
+          example: default
+        title:
+          type:
+            - string
+            - "null"
+          maxLength: 200
+          default: null
+          description: Optional initial chat title; defaults to `"New chat"` when omitted or blank.
+          example: Q4 Architecture Review
+
+    ChatRenameRequest:
+      type: object
+      description: Request payload to rename an existing persisted chat session.
+      required:
+        - title
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: New trimmed non-empty title for the chat.
+          example: EU Data Breach Clauses
+
+    ChatSummary:
+      type: object
+      description: Summary metadata for a persisted chat session displayed in the sidebar.
+      required:
+        - chat_id
+        - collection_id
+        - title
+        - message_count
+        - created_at
+        - updated_at
+      properties:
+        chat_id:
+          type: string
+          format: uuid
+          example: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+        collection_id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          example: default
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          example: Breach Notification Timeline
+        message_count:
+          type: integer
+          minimum: 0
+          example: 4
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-10T10:15:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-12-10T10:22:00Z"
+
+    ChatListResponse:
+      type: object
+      description: Ordered list of persisted chats belonging to a collection.
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatSummary"
+
+    ChatMessage:
+      type: object
+      description: Single persisted user or assistant turn belonging to a chat thread.
+      required:
+        - message_id
+        - role
+        - content
+        - sources
+        - model
+        - usage
+        - error
+        - created_at
+      properties:
+        message_id:
+          type: string
+          format: uuid
+          example: 66666666-7777-4888-8999-aaaaaaaaaaaa
+        role:
+          type: string
+          enum:
+            - user
+            - assistant
+          example: assistant
+        content:
+          type: string
+          example: "Confirmed security breaches must be reported within 48 hours [1]."
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceCitation"
+        model:
+          type:
+            - string
+            - "null"
+          example: qwen2.5:3b
+        usage:
+          anyOf:
+            - $ref: "#/components/schemas/QueryUsage"
+            - type: "null"
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/Error"
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-10T10:15:32Z"
+
+    ChatDetail:
+      type: object
+      description: Persisted chat metadata paired with its complete ordered message history.
+      required:
+        - chat_id
+        - collection_id
+        - title
+        - message_count
+        - created_at
+        - updated_at
+        - messages
+      properties:
+        chat_id:
+          type: string
+          format: uuid
+          example: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+        collection_id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+          example: default
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          example: Breach Notification Timeline
+        message_count:
+          type: integer
+          minimum: 0
+          example: 2
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-10T10:15:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-12-10T10:16:00Z"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
 
     DocumentUploadItem:
       type: object
@@ -1575,6 +2002,14 @@ components:
           default: default
           description: Target collection to search; defaults to `"default"`.
           example: legal
+        chat_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+          default: null
+          description: Optional persisted chat UUID within `collection_id` to record this user/assistant turn.
+          example: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
         document_ids:
           type:
             - array

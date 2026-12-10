@@ -246,3 +246,114 @@ async def test_api_query_pre_stream_vector_store_unavailable_returns_503(
     )
     assert resp.status_code == 503
     assert resp.json()["code"] == "VECTOR_STORE_UNAVAILABLE"
+
+
+async def test_api_query_persists_sync_sse_and_error_turns_in_chat(
+    app_bundle: TestAppBundle,
+) -> None:
+    doc_id = uuid4()
+    chunk = RetrievedChunk(
+        document_id=doc_id,
+        collection_id="default",
+        chunk_index=0,
+        filename="dpa.pdf",
+        page_number=2,
+        section="Breach Notification",
+        text="Security incidents are reported within 48 hours.",
+        contextualized_text="Breach Notification\nSecurity incidents are reported within 48 hours.",
+        score=0.91,
+    )
+    _wire_rag_doubles(app_bundle, chunks=[chunk])
+
+    # Create a chat in default collection
+    chat = (await app_bundle.client.post("/api/v1/chats", json={"collection_id": "default"})).json()
+    chat_id = chat["chat_id"]
+
+    # 1. Execute SSE streaming query attached to chat_id -> auto-titles and saves both turns
+    sse_resp = await app_bundle.client.post(
+        "/api/v1/query",
+        json={
+            "query": "When are security breaches reported?",
+            "collection_id": "default",
+            "chat_id": chat_id,
+            "stream": True,
+        },
+    )
+    assert sse_resp.status_code == 200
+    frames = _parse_sse_frames(sse_resp.text)
+    assert [ev for ev, _ in frames] == ["sources", "token", "token", "done"]
+
+    detail = (await app_bundle.client.get(f"/api/v1/chats/{chat_id}")).json()
+    assert detail["title"] == "When are security breaches reported?"
+    assert detail["message_count"] == 2
+    assert detail["messages"][0]["role"] == "user"
+    assert detail["messages"][0]["content"] == "When are security breaches reported?"
+    assert detail["messages"][1]["role"] == "assistant"
+    assert detail["messages"][1]["content"] == "Breach notifications within 48 hours [1]."
+    assert len(detail["messages"][1]["sources"]) == 1
+    assert detail["messages"][1]["model"] == "qwen2.5:3b"
+    assert detail["messages"][1]["usage"]["total_tokens"] == 75
+    assert detail["messages"][1]["error"] is None
+
+    # 2. Execute follow-up sync JSON query without passing history -> persists turns 3 & 4
+    sync_resp = await app_bundle.client.post(
+        "/api/v1/query",
+        json={
+            "query": "Any exceptions?",
+            "collection_id": "default",
+            "chat_id": chat_id,
+            "stream": False,
+        },
+    )
+    assert sync_resp.status_code == 200
+    detail2 = (await app_bundle.client.get(f"/api/v1/chats/{chat_id}")).json()
+    assert detail2["message_count"] == 4
+    assert [m["role"] for m in detail2["messages"]] == ["user", "assistant", "user", "assistant"]
+
+    # 3. Mid-stream error preserves partial content + structured error envelope
+    _wire_rag_doubles(app_bundle, chunks=[chunk], fail_mid_stream=True)
+    err_resp = await app_bundle.client.post(
+        "/api/v1/query",
+        json={
+            "query": "Trigger error",
+            "collection_id": "default",
+            "chat_id": chat_id,
+            "stream": True,
+        },
+    )
+    assert err_resp.status_code == 200
+    detail3 = (await app_bundle.client.get(f"/api/v1/chats/{chat_id}")).json()
+    assert detail3["message_count"] == 6
+    last_msg = detail3["messages"][-1]
+    assert last_msg["role"] == "assistant"
+    assert last_msg["content"] == "Breach notifications "
+    assert last_msg["error"]["code"] == "MODEL_UNAVAILABLE"
+
+    # 4. Mismatched collection or unknown chat_id returns 404 CHAT_NOT_FOUND
+    await app_bundle.client.post(
+        "/api/v1/collections",
+        json={"collection_id": "legal", "name": "Legal"},
+    )
+    mismatch = await app_bundle.client.post(
+        "/api/v1/query",
+        json={
+            "query": "Wrong collection",
+            "collection_id": "legal",
+            "chat_id": chat_id,
+            "stream": False,
+        },
+    )
+    assert mismatch.status_code == 404
+    assert mismatch.json()["code"] == "CHAT_NOT_FOUND"
+
+    unknown_chat = await app_bundle.client.post(
+        "/api/v1/query",
+        json={
+            "query": "Unknown chat",
+            "collection_id": "default",
+            "chat_id": str(uuid4()),
+            "stream": False,
+        },
+    )
+    assert unknown_chat.status_code == 404
+    assert unknown_chat.json()["code"] == "CHAT_NOT_FOUND"

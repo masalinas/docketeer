@@ -86,6 +86,11 @@ class DocumentNotFoundError(DocketeerError):
     code = ErrorCode.DOCUMENT_NOT_FOUND
 
 
+class ChatNotFoundError(DocketeerError):
+    status_code = 404
+    code = ErrorCode.CHAT_NOT_FOUND
+
+
 class RateLimitedError(DocketeerError):
     status_code = 429
     code = ErrorCode.RATE_LIMITED
