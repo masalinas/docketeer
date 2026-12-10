@@ -193,11 +193,13 @@ def create_app(
                 prefer_grpc=cfg.qdrant_prefer_grpc,
                 quantization_enabled=cfg.qdrant_quantization_enabled,
                 upsert_batch_size=cfg.qdrant_upsert_batch_size,
+                auto_switch_alias=cfg.qdrant_auto_switch_alias,
             )
             vs_adapter = vs_concrete
 
         sparse_adapter: SparseEncoder = sparse_encoder or FastEmbedSparseEncoder(
-            mode=cfg.sparse_encoder
+            mode=cfg.sparse_encoder,
+            fallback_to_hash=False,
         )
 
         reranker_adapter: RerankerProvider = (

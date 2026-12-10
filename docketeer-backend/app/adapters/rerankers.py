@@ -41,13 +41,19 @@ class FlashRankReranker:
     def __init__(
         self,
         *,
-        model_name: str = "ms-marco-MiniLM-L-12-v2",
+        model_name: str = "ms-marco-MultiBERT-L-12",
+        cache_dir: str | None = None,
         fallback_to_noop: bool = True,
     ) -> None:
         self._model_name = model_name
+        self._cache_dir = cache_dir or None
         self._fallback_to_noop = fallback_to_noop
         self._ranker: Any | None = None
         self._init_lock = asyncio.Lock()
+
+    @property
+    def cache_dir(self) -> str | None:
+        return self._cache_dir
 
     @property
     def is_enabled(self) -> bool:
@@ -64,6 +70,8 @@ class FlashRankReranker:
             def _load() -> Any:
                 from flashrank import Ranker
 
+                if self._cache_dir:
+                    return Ranker(model_name=self._model_name, cache_dir=self._cache_dir)
                 return Ranker(model_name=self._model_name)
 
             try:

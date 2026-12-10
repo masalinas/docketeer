@@ -80,6 +80,7 @@ def build_reranker_provider(cfg: Settings) -> RerankerProvider:
     if cfg.reranker_provider == "flashrank":
         return FlashRankReranker(
             model_name=cfg.reranker_model,
+            cache_dir=cfg.flashrank_cache_dir,
             fallback_to_noop=cfg.reranker_fallback_on_error,
         )
     if cfg.reranker_provider == "http" and cfg.reranker_base_url:

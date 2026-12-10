@@ -196,7 +196,7 @@ class EmbedJobProcessor:
             for offset in range(0, total_chunks, self.batch_size):
                 batch = chunks[offset : offset + self.batch_size]
                 dense_texts = [c.contextualized_text for c in batch]
-                sparse_texts = [c.text for c in batch]
+                sparse_texts = [f"{c.section}\n{c.text}" if c.section else c.text for c in batch]
 
                 dense_vectors, sparse_vectors = await asyncio.gather(
                     self.embedding_provider.embed_documents(dense_texts),

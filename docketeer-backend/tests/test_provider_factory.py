@@ -96,12 +96,16 @@ async def test_provider_factory_aws_bedrock_tier_without_base_urls() -> None:
 
 def test_provider_factory_flashrank_and_unconfigured_defaults() -> None:
     cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         embedding_provider="openai_compatible",
         embedding_base_url=None,
         llm_provider="openai_compatible",
         llm_base_url=None,
         reranker_provider="flashrank",
+        flashrank_cache_dir="/cache/flashrank",
     )
     assert build_embedding_provider(cfg) is None
     assert build_llm_provider(cfg) is None
-    assert isinstance(build_reranker_provider(cfg), FlashRankReranker)
+    reranker = build_reranker_provider(cfg)
+    assert isinstance(reranker, FlashRankReranker)
+    assert reranker.cache_dir == "/cache/flashrank"

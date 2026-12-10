@@ -45,7 +45,10 @@ async def run_embed_worker(cfg: Settings | None = None) -> None:
         app_cfg, default_base_url="http://localhost:11434/v1"
     )
     assert embedding_provider is not None
-    sparse_encoder = FastEmbedSparseEncoder(mode=app_cfg.sparse_encoder)
+    sparse_encoder = FastEmbedSparseEncoder(
+        mode=app_cfg.sparse_encoder,
+        fallback_to_hash=False,
+    )
     vector_store = QdrantVectorStore(
         qdrant_url=qdrant_url,
         model_name=app_cfg.embedding_model,
@@ -55,6 +58,7 @@ async def run_embed_worker(cfg: Settings | None = None) -> None:
         prefer_grpc=app_cfg.qdrant_prefer_grpc,
         quantization_enabled=app_cfg.qdrant_quantization_enabled,
         upsert_batch_size=app_cfg.qdrant_upsert_batch_size,
+        auto_switch_alias=app_cfg.qdrant_auto_switch_alias,
     )
 
     try:

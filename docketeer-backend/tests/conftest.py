@@ -109,7 +109,12 @@ async def app_bundle() -> AsyncIterator[TestAppBundle]:
     vector_cleanup = SpyVectorCleaner(enabled=False)
 
     cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         database_url="sqlite+aiosqlite:///:memory:",
+        qdrant_url=None,
+        embedding_base_url=None,
+        llm_base_url=None,
+        reranker_provider="disabled",
         poll_retry_after_seconds=2,
         sse_heartbeat_seconds=0.1,
         max_file_size_bytes=1024 * 1024,

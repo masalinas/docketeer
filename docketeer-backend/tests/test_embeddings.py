@@ -255,6 +255,17 @@ async def test_fastembed_mode_falls_back_gracefully_when_not_installed(
 
 
 @pytest.mark.asyncio
+async def test_fastembed_mode_raises_when_strict_and_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+    encoder = FastEmbedSparseEncoder(mode="fastembed", fallback_to_hash=False)
+    with pytest.raises(ImportError):
+        await encoder.encode_query("hybrid search bm25")
+    assert encoder.effective_mode == "fastembed"
+
+
+@pytest.mark.asyncio
 async def test_fastembed_mode_uses_fastembed_when_available(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -54,8 +54,12 @@ async def test_flashrank_reranker_scores_and_sorts_when_available(
             self.passages = passages
 
     class FakeRanker:
-        def __init__(self, *, model_name: str) -> None:
+        seen_kwargs: dict[str, Any] = {}
+
+        def __init__(self, *, model_name: str, cache_dir: str | None = None) -> None:
             self.model_name = model_name
+            self.cache_dir = cache_dir
+            FakeRanker.seen_kwargs = {"model_name": model_name, "cache_dir": cache_dir}
 
         def rerank(self, req: FakeRerankRequest) -> list[dict[str, Any]]:
             # Rank chunk 2 highest, then chunk 0, then chunk 1
@@ -68,10 +72,18 @@ async def test_flashrank_reranker_scores_and_sorts_when_available(
     fake_mod = SimpleNamespace(Ranker=FakeRanker, RerankRequest=FakeRerankRequest)
     monkeypatch.setitem(sys.modules, "flashrank", fake_mod)
 
-    reranker = FlashRankReranker(model_name="ms-marco-MiniLM-L-12-v2")
+    reranker = FlashRankReranker(
+        model_name="ms-marco-MultiBERT-L-12",
+        cache_dir="/cache/flashrank",
+    )
     assert reranker.is_enabled is True
+    assert reranker.cache_dir == "/cache/flashrank"
     candidates = _make_candidates(3)
     top = await reranker.rerank(query="retention policy", candidates=candidates, top_k=2)
+    assert FakeRanker.seen_kwargs == {
+        "model_name": "ms-marco-MultiBERT-L-12",
+        "cache_dir": "/cache/flashrank",
+    }
     assert [c.chunk_index for c in top] == [2, 0]
     assert top[0].score == pytest.approx(0.95)
     assert top[1].score == pytest.approx(0.7)

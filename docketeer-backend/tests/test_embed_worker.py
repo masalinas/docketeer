@@ -20,6 +20,7 @@ from app.db.models import Base
 from app.db.repositories import CollectionRepository, DocumentRepository
 from app.db.session import create_engine_and_sessionmaker
 from app.models.common import DocumentStatus, ErrorCode
+from app.ports.embeddings import SparseVector
 from app.ports.parser import ParsedChunk
 from app.workers.base import StreamMessage, StreamWorker, StreamWorkerConfig
 from app.workers.embed_processor import EmbedJobProcessor
@@ -529,6 +530,108 @@ async def test_embed_worker_poison_pill_exceeding_max_attempts_routes_to_dlq_wit
         async with factory() as session:
             doc = await DocumentRepository(session).get_by_id(doc_id)
             assert doc is not None and doc.status == DocumentStatus.failed.value
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_embed_worker_prefixes_section_heading_in_sparse_texts() -> None:
+    @dataclass
+    class _SpySparseEncoder:
+        seen_texts: list[str] = field(default_factory=list)
+
+        async def encode_documents(self, texts: list[str]) -> list[SparseVector]:
+            self.seen_texts.extend(texts)
+            return [SparseVector(indices=[idx + 1], values=[1.0]) for idx in range(len(texts))]
+
+        async def encode_query(self, text: str) -> SparseVector:
+            return SparseVector(indices=[1], values=[1.0])
+
+    embedder = _StubEmbeddingProvider(dim=4)
+    (
+        engine,
+        factory,
+        redis,
+        blob_store,
+        queue,
+        _fake_qdrant,
+        _vector_store,
+        processor,
+        worker,
+    ) = await _setup_embed_worker(embedder, batch_size=4)
+    spy_sparse = _SpySparseEncoder()
+    processor.sparse_encoder = spy_sparse
+
+    try:
+        doc_id = uuid4()
+        chunks_key = constants.parsed_chunks_key(str(doc_id))
+        chunks = [
+            ParsedChunk(
+                chunk_index=0,
+                document_id=doc_id,
+                collection_id="default",
+                filename="paper.pdf",
+                page_number=3,
+                section="2.2 Preprocessing, Windowing, and Feature Extraction",
+                text="Continuous 6-channel inertial streams were segmented into windows.",
+                contextualized_text=(
+                    "paper.pdf\n2.2 Preprocessing, Windowing, and Feature Extraction\n"
+                    "Continuous 6-channel inertial streams were segmented into windows."
+                ),
+                token_count=20,
+                char_count=66,
+            ),
+            ParsedChunk(
+                chunk_index=1,
+                document_id=doc_id,
+                collection_id="default",
+                filename="paper.pdf",
+                page_number=1,
+                section=None,
+                text="Unheaded preamble paragraph.",
+                contextualized_text="paper.pdf\nUnheaded preamble paragraph.",
+                token_count=8,
+                char_count=28,
+            ),
+        ]
+        raw_jsonl = ("\n".join(c.model_dump_json() for c in chunks) + "\n").encode("utf-8")
+        await blob_store.put_object(chunks_key, raw_jsonl, "application/x-ndjson")
+
+        async with factory() as session:
+            repo = DocumentRepository(session)
+            await repo.create(
+                document_id=doc_id,
+                collection_id="default",
+                filename="paper.pdf",
+                content_type="application/pdf",
+                file_size_bytes=1024,
+                sha256="9" * 64,
+                s3_key=constants.raw_s3_key("default", str(doc_id), "paper.pdf"),
+            )
+            await repo.update_status(
+                doc_id, status=DocumentStatus.embedding, progress=0.0, chunk_count=2
+            )
+
+        await queue.enqueue_embed_job(
+            document_id=doc_id,
+            collection_id="default",
+            chunks_s3_key=chunks_key,
+            chunk_count=2,
+            filename="paper.pdf",
+        )
+
+        dispatched = await worker.read_once()
+        assert dispatched == 1
+        await worker.wait_in_flight()
+
+        assert spy_sparse.seen_texts == [
+            (
+                "2.2 Preprocessing, Windowing, and Feature Extraction\n"
+                "Continuous 6-channel inertial streams were segmented into windows."
+            ),
+            "Unheaded preamble paragraph.",
+        ]
     finally:
         await redis.aclose()
         await engine.dispose()

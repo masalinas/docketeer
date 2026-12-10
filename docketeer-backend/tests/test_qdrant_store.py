@@ -30,6 +30,7 @@ class FakeAsyncQdrantClient:
         self.payload_indexes: dict[str, set[str]] = {}
         self.points: dict[str, dict[str, qmodels.PointStruct]] = {}
         self.upsert_batch_sizes: list[int] = []
+        self.alias_operations: list[list[Any]] = []
         self.fail_on_upsert = False
         self.fail_on_query = False
         self.last_query_kwargs: dict[str, Any] | None = None
@@ -70,8 +71,11 @@ class FakeAsyncQdrantClient:
         )
 
     async def update_collection_aliases(self, *, change_aliases_operations: list[Any]) -> None:
+        self.alias_operations.append(list(change_aliases_operations))
         for op in change_aliases_operations:
-            if isinstance(op, qmodels.CreateAliasOperation):
+            if isinstance(op, qmodels.DeleteAliasOperation):
+                self.aliases.pop(op.delete_alias.alias_name, None)
+            elif isinstance(op, qmodels.CreateAliasOperation):
                 self.aliases[op.create_alias.alias_name] = op.create_alias.collection_name
 
     async def upsert(
@@ -281,6 +285,50 @@ async def test_ensure_collection_creates_hybrid_schema_indexes_and_alias() -> No
         "document_id",
         "ingestion_version",
     }
+
+
+@pytest.mark.asyncio
+async def test_ensure_collection_preserves_or_switches_alias_based_on_flag() -> None:
+    fake_client = FakeAsyncQdrantClient()
+    old_store = QdrantVectorStore(
+        qdrant_url="http://qdrant:6333",
+        model_name="nomic-embed-text",
+        dimension=768,
+        alias_name="chunks_active",
+        client=fake_client,
+    )
+    await old_store.ensure_collection(768)
+    assert fake_client.aliases["chunks_active"] == "chunks_nomic_embed_text_768"
+
+    # Default auto_switch_alias=False preserves existing alias safely
+    new_store_safe = QdrantVectorStore(
+        qdrant_url="http://qdrant:6333",
+        model_name="bge-m3",
+        dimension=1024,
+        alias_name="chunks_active",
+        auto_switch_alias=False,
+        client=fake_client,
+    )
+    await new_store_safe.ensure_collection(1024)
+    assert "chunks_bge_m3_1024" in fake_client.collections
+    assert fake_client.aliases["chunks_active"] == "chunks_nomic_embed_text_768"
+
+    # Explicit auto_switch_alias=True atomically repoints alias without deleting old collection
+    new_store_switch = QdrantVectorStore(
+        qdrant_url="http://qdrant:6333",
+        model_name="bge-m3",
+        dimension=1024,
+        alias_name="chunks_active",
+        auto_switch_alias=True,
+        client=fake_client,
+    )
+    await new_store_switch.ensure_collection(1024)
+    assert fake_client.aliases["chunks_active"] == "chunks_bge_m3_1024"
+    assert "chunks_nomic_embed_text_768" in fake_client.collections
+    last_ops = fake_client.alias_operations[-1]
+    assert len(last_ops) == 2
+    assert isinstance(last_ops[0], qmodels.DeleteAliasOperation)
+    assert isinstance(last_ops[1], qmodels.CreateAliasOperation)
 
 
 @pytest.mark.asyncio

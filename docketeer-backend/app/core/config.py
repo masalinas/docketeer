@@ -44,12 +44,13 @@ class Settings(BaseSettings):
     qdrant_prefer_grpc: bool = False
     qdrant_quantization_enabled: bool = True
     qdrant_upsert_batch_size: int = Field(default=128, ge=1, le=2048)
+    qdrant_auto_switch_alias: bool = False
 
     # Dense embedding provider (OpenAI-compatible / Ollama / Infinity / TEI / vLLM / AWS Bedrock)
     embedding_provider: Literal["openai_compatible", "ollama", "bedrock"] = "openai_compatible"
     embedding_base_url: str | None = None
-    embedding_model: str = "nomic-embed-text"
-    embedding_dimension: int = Field(default=768, ge=1)
+    embedding_model: str = "bge-m3"
+    embedding_dimension: int = Field(default=1024, ge=1)
     embedding_api_key: str = "ollama"
     embedding_batch_size: int = Field(default=32, ge=1, le=512)
     embedding_concurrency: int = Field(default=2, ge=1)
@@ -110,8 +111,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
 
     # Reranker provider ("disabled", "flashrank" CPU ONNX, "http" Infinity/TEI, or "bedrock")
-    reranker_provider: Literal["disabled", "flashrank", "http", "bedrock"] = "disabled"
-    reranker_model: str = "ms-marco-MiniLM-L-12-v2"
+    reranker_provider: Literal["disabled", "flashrank", "http", "bedrock"] = "flashrank"
+    reranker_model: str = "ms-marco-MultiBERT-L-12"
+    flashrank_cache_dir: str | None = None
     reranker_base_url: str | None = None
     reranker_api_key: str = ""
     reranker_timeout_seconds: float = Field(default=15.0, gt=0)

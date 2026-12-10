@@ -33,7 +33,7 @@ from app.models.common import ErrorCode
 
 
 def test_settings_defaults_align_with_contract_limits() -> None:
-    cfg = Settings()
+    cfg = Settings(_env_file=None)  # type: ignore[call-arg]
     assert cfg.max_files_per_request == 10
     assert cfg.max_file_size_bytes == 52_428_800
     assert cfg.default_page_limit == 20
@@ -41,12 +41,13 @@ def test_settings_defaults_align_with_contract_limits() -> None:
     assert cfg.poll_retry_after_seconds == 2
     assert cfg.sse_heartbeat_seconds == 15.0
     assert cfg.embedding_provider == "openai_compatible"
-    assert cfg.embedding_model == "nomic-embed-text"
-    assert cfg.embedding_dimension == 768
+    assert cfg.embedding_model == "bge-m3"
+    assert cfg.embedding_dimension == 1024
     assert cfg.embedding_batch_size == 32
     assert cfg.embedding_concurrency == 2
     assert cfg.qdrant_quantization_enabled is True
     assert cfg.qdrant_upsert_batch_size == 128
+    assert cfg.qdrant_auto_switch_alias is False
     assert cfg.embed_worker_concurrency == 2
     assert cfg.embed_worker_max_attempts == 3
     assert cfg.embed_worker_heartbeat_file == "/tmp/worker_embed_heartbeat"
@@ -54,7 +55,9 @@ def test_settings_defaults_align_with_contract_limits() -> None:
     assert cfg.llm_model == "qwen2.5:3b"
     assert cfg.llm_temperature == 0.1
     assert cfg.llm_max_tokens == 1024
-    assert cfg.reranker_provider == "disabled"
+    assert cfg.reranker_provider == "flashrank"
+    assert cfg.reranker_model == "ms-marco-MultiBERT-L-12"
+    assert cfg.flashrank_cache_dir is None
     assert cfg.reranker_fallback_on_error is True
     assert cfg.rag_retrieval_oversample_factor == 4
     assert cfg.rag_max_candidates == 50

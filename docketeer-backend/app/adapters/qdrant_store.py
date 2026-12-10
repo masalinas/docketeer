@@ -48,6 +48,7 @@ class QdrantVectorStore:
         prefer_grpc: bool = False,
         quantization_enabled: bool = True,
         upsert_batch_size: int = 128,
+        auto_switch_alias: bool = False,
         timeout_seconds: int = 30,
         client: Any | None = None,
     ) -> None:
@@ -58,6 +59,7 @@ class QdrantVectorStore:
         self._physical_name = build_physical_collection_name(model_name, dimension)
         self._quantization_enabled = quantization_enabled
         self._upsert_batch_size = max(1, upsert_batch_size)
+        self._auto_switch_alias = auto_switch_alias
         self._collection_ready = False
         self._owns_client = client is None
         self._client: Any = client or AsyncQdrantClient(
@@ -65,6 +67,7 @@ class QdrantVectorStore:
             api_key=api_key or None,
             prefer_grpc=prefer_grpc,
             timeout=timeout_seconds,
+            check_compatibility=False,  # Evita la petición inicial y elimina el warning
         )
 
     @property
@@ -145,11 +148,32 @@ class QdrantVectorStore:
             if alias_desc.alias_name == self._alias_name:
                 if alias_desc.collection_name == self._physical_name:
                     return
-                logger.warning(
-                    "qdrant_alias_points_to_different_collection",
+                if not self._auto_switch_alias:
+                    logger.warning(
+                        "qdrant_alias_points_to_different_collection",
+                        alias=self._alias_name,
+                        current_collection=alias_desc.collection_name,
+                        expected_collection=self._physical_name,
+                    )
+                    return
+                await self._client.update_collection_aliases(
+                    change_aliases_operations=[
+                        qmodels.DeleteAliasOperation(
+                            delete_alias=qmodels.DeleteAlias(alias_name=self._alias_name)
+                        ),
+                        qmodels.CreateAliasOperation(
+                            create_alias=qmodels.CreateAlias(
+                                collection_name=self._physical_name,
+                                alias_name=self._alias_name,
+                            )
+                        ),
+                    ]
+                )
+                logger.info(
+                    "qdrant_alias_switched",
                     alias=self._alias_name,
-                    current_collection=alias_desc.collection_name,
-                    expected_collection=self._physical_name,
+                    previous_collection=alias_desc.collection_name,
+                    collection=self._physical_name,
                 )
                 return
 

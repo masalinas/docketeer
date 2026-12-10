@@ -49,7 +49,12 @@ async def _rate_limited_client(
     event_bus = RedisEventBus(fake_redis)
 
     cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         database_url="sqlite+aiosqlite:///:memory:",
+        qdrant_url=None,
+        embedding_base_url=None,
+        llm_base_url=None,
+        reranker_provider="disabled",
         rate_limit_enabled=True,
         rate_limit_window_seconds=60,
         rate_limit_upload_per_minute=upload_limit,
